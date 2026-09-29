@@ -1,0 +1,29 @@
+# 仅用于合成工程样例或已经生成的外部预测，不运行真实标注模型。
+executor: local
+max_in_flight: 1
+max_retries: 2
+retry_backoff_s: 0.1
+cache_dir: null
+hand_chunk_frames: 60
+session_batch_size: 1
+budget:
+  gpu_count: 16
+  target_video_hours: 10000
+  days: 30
+  reserve_fraction: 0.2
+stages:
+  calibration:
+    backend: provided
+    resources: {cpus: 1, gpus: 0, memory_gb: 1}
+  camera:
+    backend: imported
+    resources: {cpus: 1, gpus: 0, memory_gb: 1}
+  hands:
+    backend: imported
+    resources: {cpus: 1, gpus: 0, memory_gb: 1}
+  caption:
+    backend: imported
+    window_s: 20
+    overlap_s: 2
+    sample_fps: 2
+    resources: {cpus: 1, gpus: 0, memory_gb: 1}

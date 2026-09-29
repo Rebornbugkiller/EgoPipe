@@ -1,0 +1,184 @@
+"""只解析配置，不在加载配置时启动模型或连接集群。"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .contracts import Resources
+
+DEFAULTS: dict[str, Any] = {
+    "executor": "local",
+    "scheduler": "barrier",
+    "streaming": {
+        "active_sessions": 14,
+        "in_flight": 16,
+        "geometry_slots": 7,
+        "geometry_stage_slots": {},
+        "geometry_priority_stages": [],
+        "caption_slots": 2,
+        "cpu_slots": 4,
+        "fingerprint_slots": 2,
+        "cpu_budget": 64,
+        "stop_admission_after_s": None,
+        "deadline_after_s": None,
+        "admission_deadline_epoch": None,
+        "deadline_epoch": None,
+    },
+    "resident_policy": {},
+    "task_key_version": 1,
+    "task_store_root": None,
+    "cluster": {},
+    "ray_address": None,
+    "ray_temp_dir": None,
+    "ray_num_cpus": None,
+    "ray_object_store_gb": None,
+    "max_in_flight": 8,
+    "max_retries": 2,
+    "retry_backoff_s": 1,
+    "lock_timeout_s": 7200,
+    "cache_dir": None,
+    "hand_chunk_frames": 900,
+    "index_decoder_threads": 0,
+    "session_batch_size": 16,
+    "external_gpu_count": 0,
+    "forecast_min_video_hours": 100,
+    "budget": {"gpu_count": 16, "target_video_hours": 10000, "days": 30, "reserve_fraction": 0.2},
+    "stages": {
+        "calibration": {"backend": "provided", "resources": {"cpus": 1, "gpus": 0}},
+        "camera": {"backend": "imported", "resources": {"cpus": 1, "gpus": 0}},
+        "hands": {"backend": "imported", "resources": {"cpus": 1, "gpus": 0}},
+        "hand_temporal": {
+            "enabled": False,
+            "backend": "temporal",
+            "resources": {"cpus": 1, "gpus": 0},
+            "parameters": {},
+        },
+        "caption": {
+            "backend": "imported",
+            "window_s": 20,
+            "overlap_s": 2,
+            "sample_fps": 2,
+            "resources": {"cpus": 1, "gpus": 0},
+        },
+    },
+}
+
+
+def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    source = yaml.safe_load(Path(path).read_text()) if path else {}
+    if source is None:
+        source = {}
+    if not isinstance(source, dict):
+        raise ValueError("配置必须为 YAML 对象")
+    unknown = set(source) - set(DEFAULTS)
+    if unknown:
+        raise ValueError(f"未知配置项：{sorted(unknown)}")
+    config = _merge(DEFAULTS, source)
+    from .decoding import validate_decoder_threads
+
+    validate_decoder_threads(config["index_decoder_threads"])
+    if config["task_key_version"] not in (1, 2):
+        raise ValueError("task_key_version 必须为 1 或 2")
+    if not isinstance(config["cluster"], dict):
+        raise ValueError("cluster 必须为对象")
+    if config["executor"] not in {"local", "ray"}:
+        raise ValueError("executor 必须为 local 或 ray")
+    if config["scheduler"] not in {"barrier", "streaming"}:
+        raise ValueError("scheduler 必须为 barrier 或 streaming")
+    streaming = config["streaming"]
+    if set(streaming) != set(DEFAULTS["streaming"]):
+        raise ValueError("streaming 包含未知配置项")
+    for key in ("active_sessions", "in_flight", "geometry_slots", "caption_slots", "cpu_slots", "fingerprint_slots", "cpu_budget"):
+        if not isinstance(streaming[key], int) or streaming[key] < 1:
+            raise ValueError(f"streaming.{key} 必须为正整数")
+    limits = streaming["geometry_stage_slots"]
+    if not isinstance(limits, dict) or set(limits) - {"calibration", "camera", "hands"}:
+        raise ValueError("geometry_stage_slots 仅支持三个几何阶段")
+    for value in limits.values():
+        if type(value) is not int or not 1 <= value <= streaming["geometry_slots"]:
+            raise ValueError("geometry_stage_slots 的槽数必须在 1 与 geometry_slots 之间")
+    priority = streaming["geometry_priority_stages"]
+    if (not isinstance(priority, list) or not all(isinstance(stage, str) for stage in priority)
+            or len(set(priority)) != len(priority) or any(stage not in limits for stage in priority)):
+        raise ValueError("geometry_priority_stages 只能列出已明确限制槽数的几何阶段，不能重复")
+    if sum(limits[stage] for stage in priority) >= streaming["geometry_slots"]:
+        raise ValueError("优先阶段必须给其余几何阶段留出共享槽")
+    for key in ("stop_admission_after_s", "deadline_after_s", "admission_deadline_epoch", "deadline_epoch"):
+        value = streaming[key]
+        if value is not None and (not math.isfinite(float(value)) or value < 0):
+            raise ValueError(f"streaming.{key} 必须为非负有限秒数或 null")
+    stop, deadline = streaming["stop_admission_after_s"], streaming["deadline_after_s"]
+    if stop is not None and deadline is not None and stop > deadline:
+        raise ValueError("停止接收新会话的时间不能晚于硬截止")
+    stop, deadline = streaming["admission_deadline_epoch"], streaming["deadline_epoch"]
+    if stop is not None and deadline is not None and stop > deadline:
+        raise ValueError("停止接收新会话的时刻不能晚于硬截止")
+    if not isinstance(config["resident_policy"], dict):
+        raise ValueError("resident_policy 必须为对象")
+    for key in ("ray_num_cpus", "ray_object_store_gb"):
+        if config[key] is not None and (not math.isfinite(float(config[key])) or config[key] <= 0):
+            raise ValueError(f"{key} 必须为正数或 null")
+    for key in ("external_gpu_count", "forecast_min_video_hours"):
+        if not math.isfinite(float(config[key])) or config[key] < 0:
+            raise ValueError(f"{key} 必须为非负有限数值")
+    for key in ("max_in_flight", "hand_chunk_frames", "session_batch_size"):
+        if not isinstance(config[key], int) or config[key] < 1:
+            raise ValueError(f"{key} 必须为正整数")
+    if not isinstance(config["max_retries"], int) or config["max_retries"] < 0:
+        raise ValueError("max_retries 必须为非负整数")
+    if config["retry_backoff_s"] < 0 or config["lock_timeout_s"] <= 0:
+        raise ValueError("重试/锁等待时间无效")
+    if set(config["stages"]) != set(DEFAULTS["stages"]):
+        raise ValueError("stages 只支持 calibration、camera、hands、hand_temporal、caption")
+    for stage in config["stages"].values():
+        Resources(**stage["resources"])
+        if not isinstance(stage.get("backend"), str):
+            raise ValueError("每个算子必须指定 backend")
+    temporal = config["stages"]["hand_temporal"]
+    if not isinstance(temporal["enabled"], bool):
+        raise ValueError("hand_temporal.enabled 必须为布尔值")
+    if temporal["backend"] != "temporal" or temporal["resources"].get("gpus", 0) != 0:
+        raise ValueError("hand_temporal 必须使用 temporal CPU 后端")
+    if not isinstance(temporal["parameters"], dict):
+        raise ValueError("hand_temporal.parameters 必须为对象")
+    if temporal["enabled"] or temporal["parameters"]:
+        from .hand_temporal import validate_temporal_config
+
+        temporal["parameters"] = validate_temporal_config(temporal["parameters"])
+    caption = config["stages"]["caption"]
+    if not 0 <= caption["overlap_s"] < caption["window_s"] or caption["sample_fps"] <= 0:
+        raise ValueError("caption 窗口和重叠配置无效")
+    budget = config["budget"]
+    if any(not math.isfinite(float(v)) for v in budget.values()):
+        raise ValueError("算力预算必须为有限数值")
+    if min(budget["gpu_count"], budget["target_video_hours"], budget["days"]) <= 0:
+        raise ValueError("算力预算必须为正数")
+    if not 0 <= budget["reserve_fraction"] < 1:
+        raise ValueError("reserve_fraction 必须位于 [0,1)")
+    return config
+
+
+def source_version() -> str:
+    """源码变化让任务缓存自动失效；部署时各节点使用相同 wheel。"""
+    root = Path(__file__).parent
+    hasher = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        hasher.update(str(path.relative_to(root)).encode())
+        hasher.update(path.read_bytes())
+    return "0.1.0+" + hasher.hexdigest()[:16]

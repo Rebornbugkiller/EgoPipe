@@ -1,0 +1,6 @@
+{
+  "method": "local_poly",
+  "window_s": 0.12,
+  "polynomial_order": 2,
+  "max_gap_s": 0.1
+}
