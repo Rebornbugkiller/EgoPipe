@@ -34,6 +34,15 @@ DEFAULTS: dict[str, Any] = {
     "task_key_version": 1,
     "task_store_root": None,
     "cluster": {},
+    "long_video": {
+        "enabled": False,
+        "target_s": 120,
+        "max_s": 300,
+        "hand_chunk_s": 15,
+        "max_split_depth": 2,
+        "source_slots": 2,
+        "motion_precheck": {"enabled": True},
+    },
     "ray_address": None,
     "ray_temp_dir": None,
     "ray_num_cpus": None,
@@ -101,6 +110,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("executor 必须为 local 或 ray")
     if config["scheduler"] not in {"barrier", "streaming"}:
         raise ValueError("scheduler 必须为 barrier 或 streaming")
+    validate_long_video(config)
     streaming = config["streaming"]
     if set(streaming) != set(DEFAULTS["streaming"]):
         raise ValueError("streaming 包含未知配置项")
@@ -162,6 +172,18 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
         temporal["parameters"] = validate_temporal_config(temporal["parameters"])
     caption = config["stages"]["caption"]
+    mode = caption.get("mode", "legacy")
+    if mode not in {"legacy", "embodied_v2"}:
+        raise ValueError("caption.mode 必须为 legacy 或 embodied_v2")
+    if mode == "embodied_v2":
+        if caption["backend"] != "vllm":
+            raise ValueError("embodied_v2 需要 caption.backend=vllm")
+        caption.setdefault("max_tokens", 4096)
+        caption.setdefault("max_images", 64)
+        if not isinstance(caption.get("model"), str) or not caption["model"].strip():
+            raise ValueError("embodied_v2 必须显式指定已部署的 model")
+        if not isinstance(caption.get("model_revision"), str) or not caption["model_revision"].strip():
+            raise ValueError("embodied_v2 必须显式指定不可变 model_revision")
     if not 0 <= caption["overlap_s"] < caption["window_s"] or caption["sample_fps"] <= 0:
         raise ValueError("caption 窗口和重叠配置无效")
     budget = config["budget"]
@@ -172,6 +194,29 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     if not 0 <= budget["reserve_fraction"] < 1:
         raise ValueError("reserve_fraction 必须位于 [0,1)")
     return config
+
+
+def validate_long_video(config: dict[str, Any]) -> None:
+    options = config.get("long_video", DEFAULTS["long_video"])
+    if not isinstance(options, dict) or set(options) != set(DEFAULTS["long_video"]):
+        raise ValueError("long_video 包含未知或缺失配置项")
+    for key in ("enabled",):
+        if type(options[key]) is not bool:
+            raise ValueError(f"long_video.{key} 必须为布尔值")
+    for key in ("target_s", "max_s", "hand_chunk_s"):
+        value = options[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"long_video.{key} 必须为正有限秒数")
+    if not options["target_s"] <= options["max_s"] <= 300:
+        raise ValueError("long_video 要求 target_s <= max_s <= 300")
+    if type(options["max_split_depth"]) is not int or not 0 <= options["max_split_depth"] <= 2:
+        raise ValueError("long_video.max_split_depth 必须为 0 到 2")
+    if type(options["source_slots"]) is not int or options["source_slots"] < 1:
+        raise ValueError("long_video.source_slots 必须为正整数")
+    if not isinstance(options["motion_precheck"], dict):
+        raise ValueError("long_video.motion_precheck 必须为对象")
+    if options["enabled"] and config["scheduler"] != "streaming":
+        raise ValueError("long_video 需要 scheduler=streaming")
 
 
 def source_version() -> str:

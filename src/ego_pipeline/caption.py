@@ -7,6 +7,7 @@ import json
 import math
 import os
 import time
+import urllib.error
 import urllib.request
 from copy import deepcopy
 from pathlib import Path
@@ -22,6 +23,30 @@ __all__ = ["VLLMCaptioner", "caption_windows", "merge_captions", "parse_caption_
 
 class CaptionServiceUnavailable(ValueError):
     """本轮已无法恢复服务；保持永久失败，外层不重复花窗口重试额度。"""
+
+
+def _http_error_details(exc: Exception) -> dict[str, Any]:
+    """只读一次有限长度的服务错误正文，供算子和成本记录共同保存。"""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return {}
+    saved = getattr(exc, "_caption_http_error_details", None)
+    if saved is not None:
+        return dict(saved)
+    details: dict[str, Any] = {"http_status": exc.code}
+    try:
+        body = exc.read(65537)
+        details.update(http_error_body=body[:65536].decode("utf-8", errors="replace"),
+                       http_error_body_truncated=len(body) > 65536)
+    except Exception as read_error:
+        # 诊断读取失败不能遮住最初的 HTTP 状态和失败原因。
+        details["http_error_body_read_error"] = type(read_error).__name__
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    exc._caption_http_error_details = details
+    return dict(details)
 
 
 def _wait_service_ready(timeout_s: float) -> float:
@@ -51,14 +76,14 @@ def _wait_service_ready(timeout_s: float) -> float:
                 raise ValueError("状态不是 JSON 对象")
             if state.get("round_id") != expected_round or state.get("caption_gate_deadline") != round_deadline:
                 last_unknown = "状态属于其他轮次或截止时间不匹配"
-            elif state.get("status") in {"finished", "error", "interrupted", "deadline"}:
+            elif state.get("caption_recovery_status") in {"exhausted", "cleanup_blocked", "deadline"}:
+                raise CaptionServiceUnavailable(f"caption 服务无法继续恢复：{state['caption_recovery_status']}")
+            elif state.get("status") in {"finished", "error", "interrupted", "deadline", "caption_unavailable"}:
                 raise CaptionServiceUnavailable("caption 所属轮次已经结束")
             elif state.get("status") not in {"starting", "running"}:
                 last_unknown = "状态尚未证明本轮正在运行"
             else:
                 status = state.get("caption_recovery_status")
-                if status in {"exhausted", "cleanup_blocked", "deadline"}:
-                    raise CaptionServiceUnavailable(f"caption 服务无法继续恢复：{status}")
                 generations = state.get("caption_generations")
                 if (status == "ready" and isinstance(generations, list) and generations
                         and isinstance(generations[-1], dict) and generations[-1].get("status") == "ready"):
@@ -171,6 +196,22 @@ class VLLMCaptioner:
         if not 0 <= self.threshold <= 1 or self.max_image_edge < 2:
             raise ValueError("复核阈值或图像尺寸无效")
 
+    def _instruction(self, duration_s: float) -> str:
+        return (
+            "按时间描述第一视角视频中的可见动作，禁止编造被遮挡动作。每张图前有窗口相对秒数。"
+            '只返回严格 JSON 对象：{"segments":[{"start_s":0,"end_s":1,'
+            '"hand":"right","action":"拿起","object":"杯子",'
+            '"caption":"右手拿起杯子","confidence":0.8,"boundary_ambiguous":false}],'
+            '"boundary_ambiguous":false}。start_s/end_s 是本窗口相对秒数，'
+            f"范围为 [0, {duration_s:.9f}]，开始必须早于结束。"
+            "hand 只允许 left/right/both/none；不确定物体写 unknown；无可辨识动作返回空 segments。"
+            "动作变化才切分，同一只手可以连续多次执行同名动作，保留它们各自时间。"
+            "confidence 只是自评，不是统计置信概率；不确定动作边界时 boundary_ambiguous=true。"
+        )
+
+    def _open_request(self, request: urllib.request.Request, timeout_s: float):
+        return urllib.request.urlopen(request, timeout=timeout_s)
+
     def _infer(
         self,
         request: dict[str, Any],
@@ -186,17 +227,7 @@ class VLLMCaptioner:
         indices = sample_frame_indices(timestamps, start_s, end_s, sample_fps)
         if not indices:
             raise ValueError("caption 窗口内没有可采样帧")
-        instruction = (
-            "按时间描述第一视角视频中的可见动作，禁止编造被遮挡动作。每张图前有窗口相对秒数。"
-            '只返回严格 JSON 对象：{"segments":[{"start_s":0,"end_s":1,'
-            '"hand":"right","action":"拿起","object":"杯子",'
-            '"caption":"右手拿起杯子","confidence":0.8,"boundary_ambiguous":false}],'
-            '"boundary_ambiguous":false}。start_s/end_s 是本窗口相对秒数，'
-            f"范围为 [0, {end_s - start_s:.9f}]，开始必须早于结束。"
-            "hand 只允许 left/right/both/none；不确定物体写 unknown；无可辨识动作返回空 segments。"
-            "动作变化才切分，同一只手可以连续多次执行同名动作，保留它们各自时间。"
-            "confidence 只是自评，不是统计置信概率；不确定动作边界时 boundary_ambiguous=true。"
-        )
+        instruction = self._instruction(end_s - start_s)
         content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
         # 仅采用冻结配置；请求不能覆盖。默认不新增调用参数，保留旧入口/测试兼容。
         decode_options = {"decoder_threads": self.decoder_threads} if self.decoder_threads else {}
@@ -234,7 +265,7 @@ class VLLMCaptioner:
             method="POST",
         )
         # 就绪门只等待，不在这里重试 HTTP；错误仍交给算子共享的有限重试额度。
-        with urllib.request.urlopen(http_request, timeout=_wait_service_ready(self.timeout)) as response:
+        with self._open_request(http_request, _wait_service_ready(self.timeout)) as response:
             body = _load_json(response.read().decode("utf-8"))
         try:
             choice = body["choices"][0]
@@ -331,8 +362,18 @@ class VLLMCaptioner:
         return {"captions": str(destination)}
 
 
-def merge_captions(paths: list[str | Path], output_path: str | Path) -> str:
+def merge_captions(paths: list[str | Path], output_path: str | Path, *, source_id: str | None = None) -> str:
     """只合并跨窗口、同主体语义且时间 IoU >= 0.7 的重复片段。"""
+    documents = [_load_json(Path(path).read_text(encoding="utf-8")) for path in paths]
+    if any(isinstance(value, dict) and value.get("schema_version") == "embodied.caption.v2"
+           for value in documents):
+        from .embodied_caption import CAPTION_SCHEMA, _write, merge_embodied_documents
+
+        if any(not isinstance(value, dict) or value.get("schema_version") != CAPTION_SCHEMA
+               for value in documents):
+            raise ValueError("不能混合合并旧版和具身双语 caption")
+        # 新版使用任务内重叠中点归属；子集允许不完整，供几何片段再做投影。
+        return _write(Path(output_path), merge_embodied_documents(documents))
     candidates: list[dict[str, Any]] = []
     windows = []
     for path in paths:
@@ -345,6 +386,11 @@ def merge_captions(paths: list[str | Path], output_path: str | Path) -> str:
         windows.append({"path": str(Path(path).resolve()), "window": window, "review": data.get("review")})
         for raw in data["segments"]:
             segment = deepcopy(raw)
+            if source_id is not None:
+                from .contracts import digest
+                segment["source_action_ids"] = [digest({"source_id": source_id,
+                    "window": {k: window[k] for k in ("start_s", "end_s") if k in window},
+                    **{k: raw[k] for k in ("start_s", "end_s", "hand", "action", "object", "caption")}})]
             start = _number(segment.get("start_s"), "start_s")
             end = _number(segment.get("end_s"), "end_s")
             if start >= end:
@@ -377,6 +423,8 @@ def merge_captions(paths: list[str | Path], output_path: str | Path) -> str:
             found["start_s"] = min(found["start_s"], segment["start_s"])
             found["end_s"] = max(found["end_s"], segment["end_s"])
             found["sources"].extend(segment["sources"])
+            if source_id is not None:
+                found["source_action_ids"] = sorted(set(found["source_action_ids"] + segment["source_action_ids"]))
             if found["caption"] != segment["caption"]:
                 found.setdefault("alternative_captions", []).append(segment["caption"])
     result = {

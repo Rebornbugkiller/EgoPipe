@@ -11,9 +11,12 @@ from .contracts import ExecutionSpec, TaskIdentity, digest, file_digest
 EXECUTION_KEYS = {
     "resources", "argv", "env", "cwd", "timeout_s", "startup_timeout_s", "python",
     "max_concurrent_requests", "gpu_lock_path", "load_gate_dir", "runtime_dir", "base_url",
-    "repo_path", "device", "crop_workers", "prefetch_frames", "frame_prefetch", "double_buffer",
+    "repo_path", "device", "crop_workers", "crop_identity_candidate", "prefetch_frames", "frame_prefetch", "double_buffer",
     "decoder_threads", "decoder_flush_on_close",
     "cooperative_feed", "feed_ready_batches", "feed_pinned_bytes", "feed_queue_bytes", "feed_crop_batches",
+    "prepared_frame_cache", "prepared_frame_cache_dir", "prepared_frame_cache_memory_bytes",
+    "prepared_frame_cache_max_bytes", "sampled_seek",
+    "crop_inplace_candidate",
     "feed_input_keys", "asset_fingerprints", "model_assets", "retry_backoff_s",
 }
 
@@ -58,7 +61,10 @@ def identity_for(stage, current, config, cfg, extra):
     recipes = config.get("_logical_stage_config") or {
         name: semantic_config(value) for name, value in config["stages"].items()
     }
-    quality = recipes if stage == "export" else recipes.get(stage, {"backend": "pyav"})
+    recipe_stage = "caption" if stage in {"caption_plan", "caption_export"} else stage
+    quality = recipes if stage == "export" else recipes.get(recipe_stage, {"backend": "pyav"})
+    if stage == "index" and (cfg.get("motion_precheck") or cfg.get("backend") == "virtual"):
+        quality = semantic_config(cfg)
     if stage == "caption" and extra and extra.get("window"):
         quality = {**quality, "window": extra["window"]}
     interval = None
@@ -66,6 +72,12 @@ def identity_for(stage, current, config, cfg, extra):
         interval = (int(extra["frame_start"]), int(extra["frame_end"]))
     elif current.get("index"):
         interval = (0, int(current["index"]["frame_count"]))
+    clip = current.get("session", {}).get("clip")
+    if clip:
+        offset = int(clip["frame_start"])
+        interval = ((offset + interval[0], offset + interval[1]) if interval is not None
+                    else (offset, int(clip["frame_end"])))
+        quality = {**quality, "virtual_clip": clip, "long_video_recipe_version": 1}
     identity = TaskIdentity(dict(current["fingerprints"]), interval, quality,
                             {"recipe_version": 2})
     argv = cfg.get("argv", [])

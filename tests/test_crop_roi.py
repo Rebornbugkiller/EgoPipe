@@ -57,9 +57,49 @@ def test_halo_preserves_full_gaussian_warp_exactly_and_input(sigma, flip, center
     assert np.array_equal(expected, actual)
     assert np.array_equal(image, snapshot)
     assert new.shape == image.shape and new.dtype == np.float64
-    assert stats.snapshot()["roi_calls"] == 1
+    assert stats.snapshot().get("roi_calls", 0) == int(sigma >= .125)
+    assert stats.snapshot().get("identity_calls", 0) == int(sigma < .125)
     assert stats.snapshot().get("fallback_calls", 0) == 0
     assert stats.snapshot()["gaussian_radius_sum"] == int(4.0 * sigma + .5)
+
+
+def test_radius_zero_returns_float64_identity_without_filter_or_support_warp():
+    image = np.random.default_rng(7).integers(0, 256, (64, 96, 3), dtype=np.uint8)
+    snapshot = image.copy()
+    stats = crop_roi.RoiStatistics()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("radius=0 不应调用 Gaussian 或支持域 warp")
+
+    result = crop_roi.gaussian_for_patch(
+        image,
+        sigma=0.05,
+        channel_axis=2,
+        preserve_range=True,
+        center_x=48,
+        center_y=32,
+        bbox_size=36,
+        patch_width=16,
+        patch_height=16,
+        flip=False,
+        gaussian=forbidden,
+        patcher=forbidden,
+        transform=transform,
+        cv2=SimpleNamespace(invertAffineTransform=inverse, BORDER_CONSTANT=0),
+        statistics=stats,
+    )
+
+    assert result.dtype == np.float64
+    assert np.array_equal(result, image.astype(np.float64))
+    assert not np.shares_memory(result, image)
+    assert np.array_equal(image, snapshot)
+    observed = stats.snapshot()
+    assert observed["gaussian_radius_sum"] == 0
+    assert observed["identity_calls"] == 1
+    assert observed.get("roi_calls", 0) == 0
+    assert observed["identity_conversion_pixels"] == image.shape[0] * image.shape[1]
+    assert observed.get("filtered_pixels", 0) == 0
+    assert observed.get("fallback_calls", 0) == 0
 
 
 def test_inadequate_proposed_rectangle_falls_back_and_is_counted(monkeypatch):

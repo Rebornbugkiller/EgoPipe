@@ -91,14 +91,37 @@ def test_unknown_or_stale_state_never_counts_as_ready_and_can_recover(tmp_path, 
 
 
 @pytest.mark.parametrize("status", ["exhausted", "cleanup_blocked", "deadline"])
-def test_recovery_terminal_state_is_permanent_and_does_not_wait(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize("round_status", ["running", "caption_unavailable"])
+def test_recovery_terminal_state_is_permanent_and_does_not_wait(tmp_path, monkeypatch, status, round_status):
     clock = Clock()
     path, state = gate(tmp_path, monkeypatch, clock=clock)
     state["caption_recovery_status"] = status
+    state["status"] = round_status
     write_json(path, state)
     with pytest.raises(caption.CaptionServiceUnavailable, match="无法继续恢复"):
         caption._wait_service_ready(10)
     assert clock.now == 1000
+
+
+def test_unavailable_round_is_terminal_even_if_legacy_state_claims_ready(tmp_path, monkeypatch):
+    clock = Clock()
+    path, state = gate(tmp_path, monkeypatch, clock=clock)
+    mark_ready(path, state)
+    state["status"] = "caption_unavailable"
+    write_json(path, state)
+    with pytest.raises(caption.CaptionServiceUnavailable, match="所属轮次已经结束"):
+        caption._wait_service_ready(10)
+    assert clock.now == 1000
+
+
+def test_unrelated_terminal_round_cannot_fail_current_request(tmp_path, monkeypatch):
+    clock = Clock()
+    path, state = gate(tmp_path, monkeypatch, clock=clock)
+    write_json(path, {**state, "round_id": "previous-round", "status": "caption_unavailable",
+                      "caption_recovery_status": "exhausted"})
+    clock.on_sleep = lambda: mark_ready(path, state)
+    assert caption._wait_service_ready(10) == pytest.approx(9.75)
+    assert clock.now == 1000.25
 
 
 @pytest.mark.parametrize("round_deadline, request_timeout, expected_time, error", [
@@ -230,9 +253,11 @@ def test_http_retry_budget_is_still_three_attempts_total(tmp_path, monkeypatch):
         runner.close()
 
 
-def test_exhausted_service_does_not_spend_http_or_outer_retry_budget(tmp_path, monkeypatch):
+@pytest.mark.parametrize("round_status", ["running", "caption_unavailable"])
+def test_exhausted_service_does_not_spend_http_or_outer_retry_budget(tmp_path, monkeypatch, round_status):
     path, state = gate(tmp_path, monkeypatch, deadline=time.time() + 30)
     state["caption_recovery_status"] = "exhausted"
+    state["status"] = round_status
     write_json(path, state)
 
     def unexpected_http(*args, **kwargs):

@@ -1,0 +1,19 @@
+{
+  "backend": "vllm",
+  "mode": "embodied_v2",
+  "model": "Qwen/Qwen3-VL-8B-Instruct",
+  "model_revision": "modelscope:1610d9f98460d59272cd9963efdf92f0cd3c8dc9",
+  "base_url": "http://127.0.0.1:8000/v1",
+  "window_s": 20,
+  "overlap_s": 2,
+  "sample_fps": 2,
+  "max_image_edge": 768,
+  "max_images": 64,
+  "max_tokens": 4096,
+  "review_enabled": true,
+  "review_confidence_threshold": 0.5,
+  "review_window_s": 6,
+  "timeout_s": 600,
+  "decoder_threads": 4,
+  "resources": {"cpus": 2, "gpus": 0, "memory_gb": 8}
+}

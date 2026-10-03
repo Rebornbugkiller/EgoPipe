@@ -28,6 +28,9 @@ class _AsyncAPI:
     def capacity(self, task: Task | None = None) -> int:
         return self._asynchronous().capacity(task)
 
+    def mark_ready(self, task: Task) -> None:
+        self._asynchronous().mark_ready(task)
+
 
 class LocalExecutor(_AsyncAPI):
     def __init__(self, root: str, config: dict[str, Any]):
@@ -99,6 +102,8 @@ class RayExecutor(_AsyncAPI):
                 limits.append(math.floor(capacity.get("memory", 0) / memory_bytes))
             slots += max(0, min(limits))
         size = min(count, self.config["max_in_flight"], slots)
+        if task.stage in {"caption_plan", "caption", "caption_export"}:
+            size = min(size, self.config["streaming"]["caption_slots"])
         if size < 1:
             raise RuntimeError(
                 f"没有存活 Ray 节点能同时容纳 {task.stage} 的 CPU/GPU/内存需求：{task.resources}"
@@ -135,7 +140,7 @@ class RayExecutor(_AsyncAPI):
             "num_gpus": first.resources.gpus,
             "memory": int(first.resources.memory_gb * 1024**3),
         }
-        if first.stage in {"hands", "caption"}:
+        if first.stage in {"hands", "caption_plan", "caption", "caption_export"}:
             from ray.data import ActorPoolStrategy
 
             try:

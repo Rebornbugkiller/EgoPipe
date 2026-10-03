@@ -137,11 +137,85 @@ class RoundProcessTree(ProcessTree):
                     pass
 
 
+class CaptionFatalLogMonitor:
+    """逐代读取服务日志；只认未捕获的关键线程异常，每次最多读 64 KiB。"""
+
+    read_limit = 64 * 1024
+    line_limit = 8192
+    traceback_limit = 64 * 1024
+    _ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    _process_prefix = re.compile(r"^\([^\n)]*\bpid=\d+[^\n)]*\)\s*")
+    _thread = re.compile(r"^Exception in thread (.+):$")
+    _exception = re.compile(r"^(?:[\w.]+(?:Error|Exception)|SystemExit|KeyboardInterrupt)(?::|$)")
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.offset = 0
+        self.identity = None
+        self.partial = b""
+        self.thread = None
+        self.traceback = False
+        self.traceback_bytes = 0
+        self.last_read_bytes = 0
+
+    def _reset_traceback(self):
+        self.thread, self.traceback, self.traceback_bytes = None, False, 0
+
+    def _line(self, raw):
+        line = self._process_prefix.sub("", self._ansi.sub("", raw.decode("utf-8", errors="replace"))).strip()
+        match = self._thread.match(line)
+        if match:
+            self._reset_traceback()
+            self.thread = match.group(1)
+        elif self.thread is not None:
+            self.traceback_bytes += len(raw)
+            if self.traceback_bytes > self.traceback_limit:
+                self._reset_traceback()
+            elif line == "Traceback (most recent call last):":
+                self.traceback = True
+            elif self.traceback and self._exception.match(line):
+                # 普通请求也可能记录同一 AssertionError；必须有本代未捕获线程栈。
+                cache_failure = line.startswith("AssertionError: Expected a cached item for mm_hash=")
+                input_thread = re.search(r"\(process_input_sockets?\)$", self.thread) is not None
+                evidence = ({"kind": "multimodal_cache_thread_failure" if cache_failure else "uncaught_input_thread",
+                             "thread": self.thread[:256], "exception": line[:512],
+                             "log_path": str(self.path), "scanned_to_offset": self.offset}
+                            if cache_failure or input_thread else None)
+                self._reset_traceback()
+                return evidence
+        return None
+
+    def poll(self):
+        self.last_read_bytes = 0
+        try:
+            with self.path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                identity = (stat.st_dev, stat.st_ino)
+                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
+                    # 每代使用独立文件；截断/轮转时旧的半截栈不能串进新内容。
+                    self.offset, self.partial = 0, b""
+                    self._reset_traceback()
+                self.identity = identity
+                stream.seek(self.offset)
+                chunk = stream.read(self.read_limit)
+        except OSError:
+            return None
+        self.offset += len(chunk)
+        self.last_read_bytes = len(chunk)
+        lines = (self.partial + chunk).split(b"\n")
+        self.partial = lines.pop()[-self.line_limit:]
+        for raw in lines:
+            evidence = self._line(raw[-self.line_limit:])
+            if evidence is not None:
+                return evidence
+        return None
+
+
 class CaptionRecovery:
     """单独恢复 caption 服务，健康检查不阻塞 driver；额外启动最多两次。"""
 
     def __init__(self, state, launch, cleanup, health, deadline, *, clock=None,
-                 startup_timeout_s=480, max_restarts=2, publish=None):
+                 startup_timeout_s=480, max_restarts=2, publish=None, log_path=None):
         if (not 0 <= max_restarts <= 2 or type(startup_timeout_s) is not int
                 or not 1 <= startup_timeout_s <= 7200):
             raise ValueError("caption 恢复最多重启两次，启动等待必须为 1–7200 秒的整数")
@@ -149,10 +223,18 @@ class CaptionRecovery:
         self.deadline, self.clock = deadline, clock or time.time
         self.startup_timeout_s, self.max_restarts = startup_timeout_s, max_restarts
         self.publish = publish or (lambda: None)
+        self.log_path = log_path
+        self.log_monitor = None
+        self.health_interval_s = 5
+        self.unhealthy_timeout_s = 30
+        self.unhealthy_checks = 3
         self.current = None
         self.row = None
         self.state.update(caption_generations=[], caption_restarts=0, caption_recovery_status="not_started",
-                          caption_restart_limit=max_restarts, caption_startup_timeout_s=startup_timeout_s)
+                          caption_restart_limit=max_restarts, caption_startup_timeout_s=startup_timeout_s,
+                          caption_health_interval_s=self.health_interval_s,
+                          caption_unhealthy_timeout_s=self.unhealthy_timeout_s,
+                          caption_unhealthy_checks=self.unhealthy_checks)
 
     @property
     def ready(self):
@@ -177,8 +259,9 @@ class CaptionRecovery:
         generation = len(self.state["caption_generations"])
         name = "caption" if generation == 0 else f"caption-restart-{generation}"
         self.current = self.launch(name)
+        self.log_monitor = CaptionFatalLogMonitor(self.log_path(name)) if self.log_path is not None else None
         self.row = {"generation": generation, "name": name, "started_at": self.clock(),
-                    "status": "starting", "health_checks": 0}
+                    "status": "starting", "health_checks": 0, "consecutive_health_failures": 0}
         process, tree = self.current
         self.row["identity"] = asdict(tree.root) if tree is not None else None
         self.row["pid"] = process.pid
@@ -209,7 +292,7 @@ class CaptionRecovery:
         self.publish()
 
     def tick(self):
-        """每次最多一次 0.5 秒 HTTP 检查；重启耗尽后不再等待或重启。"""
+        """就绪后仍巡检；暂时繁忙留足宽限，确认失败才使用原有重启预算。"""
         if self.terminal or self.current is None:
             return False
         if self.clock() >= self.deadline:
@@ -219,8 +302,17 @@ class CaptionRecovery:
         if self.current[0].poll() is not None:
             self._failed("process_exited")
             return True
-        if self.ready:
-            return False
+        log_changed = False
+        if self.log_monitor is not None:
+            fatal = self.log_monitor.poll()
+            log_changed = bool(self.log_monitor.last_read_bytes)
+            self.row["log_scanned_bytes"] = self.log_monitor.offset
+            if fatal is not None:
+                self.row["fatal_log_evidence"] = fatal
+                self._failed("fatal_service_thread")
+                return True
+        if self.ready and self.clock() - self.row["last_health_at"] < self.health_interval_s:
+            return log_changed
         self.row["health_checks"] += 1
         self.row["last_health_at"] = self.clock()
         try:
@@ -231,9 +323,18 @@ class CaptionRecovery:
             self.row["last_health_status"] = "not_ready"
             self.row["last_health_error_type"] = type(exc).__name__
         if ready:
-            self.row.update(status="ready", ready_at=self.clock())
+            self.row.update(status="ready", consecutive_health_failures=0)
+            self.row.pop("unhealthy_since", None)
+            self.row.pop("last_health_error_type", None)
+            self.row.setdefault("ready_at", self.clock())
             self.state["caption_recovery_status"] = "ready"
             self.state.setdefault("service_ready_at", self.clock())
+        elif "ready_at" in self.row:
+            self.row["consecutive_health_failures"] += 1
+            self.row.setdefault("unhealthy_since", self.clock())
+            if (self.row["consecutive_health_failures"] >= self.unhealthy_checks
+                    and self.clock() - self.row["unhealthy_since"] >= self.unhealthy_timeout_s):
+                self._failed("continuous_health_failure")
         elif self.clock() - self.row["started_at"] >= self.startup_timeout_s:
             self._failed("startup_health_timeout")
         self.publish()
@@ -518,6 +619,7 @@ def supervise(args):
                 clean_component, caption_health, cleanup_at,
                 startup_timeout_s=startup_timeout_s,
                 publish=lambda: atomic_json(root / "state.json", state),
+                log_path=lambda name: root / f"{name}.log",
             )
             caption.start()
         if not stopping and time.time() < cleanup_at:
@@ -532,17 +634,20 @@ def supervise(args):
                     state.update(status="finished", returncode=driver.returncode, driver_finished_at=time.time())
                     break
                 if caption is not None:
-                    if caption.tick():
+                    if not caption.terminal and caption.tick():
                         atomic_json(root / "state.json", state)
                     if caption.terminal:
-                        # 恢复已耗尽时 caption gate 永远不会再打开。保留已提交产物，
-                        # 立即进入本轮既有按身份清理，避免 driver 继续算几何或等到总截止。
-                        state.update(status="caption_unavailable", stop_reason="caption_unavailable",
-                                     caption_unavailable_at=time.time(),
-                                     caption_was_ready=any("ready_at" in row for row in state["caption_generations"]),
-                                     caption_terminal_status=state["caption_recovery_status"])
-                        atomic_json(root / "state.json", state)
-                        break
+                        if "caption_unavailable_at" not in state:
+                            state.update(caption_unavailable_at=time.time(),
+                                         caption_was_ready=any("ready_at" in row for row in state["caption_generations"]),
+                                         caption_terminal_status=state["caption_recovery_status"])
+                            atomic_json(root / "state.json", state)
+                        # 恢复耗尽只关闭字幕门；driver 传播分支失败，几何继续到完成或原截止。
+                        # 无法核实旧服务清理则仍停止整轮，不能忽略身份验证失败继续运行。
+                        if state["caption_recovery_status"] != "exhausted":
+                            state.update(status="caption_unavailable", stop_reason="caption_unavailable")
+                            atomic_json(root / "state.json", state)
+                            break
                 time.sleep(max(0, 1 - (time.monotonic() - before)))
             else:
                 state["status"] = "interrupted" if stopping else "deadline"

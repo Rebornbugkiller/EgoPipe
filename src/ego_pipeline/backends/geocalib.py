@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import numpy as np
@@ -25,6 +26,7 @@ class GeoCalibBackend:
     def __init__(self, config: dict[str, Any]):
         self.config = config
         self.model = None
+        self.last_metrics: dict[str, Any] = {}
 
     def _load(self):
         if self.model is None:
@@ -35,6 +37,7 @@ class GeoCalibBackend:
         return self.model
 
     def run(self, request: dict[str, Any]) -> dict[str, str]:
+        self.last_metrics = {}
         if request.get("calibration") is not None:
             from .common import camera_parameters
 
@@ -46,6 +49,9 @@ class GeoCalibBackend:
             decoder_threads = validate_decoder_threads(self.config.get("decoder_threads", 0))
         except ValueError as exc:
             raise BackendError(str(exc)) from exc
+        sampled_seek = self.config.get("sampled_seek", False)
+        if type(sampled_seek) is not bool:
+            raise BackendError("sampled_seek 必须为布尔值")
         if self.config.get("camera_model", "pinhole") != "pinhole":
             raise BackendError("v0.1 的 GeoCalib 导出仅核实了 pinhole；鱼眼请提供已知标定或显式外部适配器")
         samples = int(self.config.get("sample_frames", 8))
@@ -55,12 +61,21 @@ class GeoCalibBackend:
         local_file(self.config.get("weights"), "GeoCalib weights")
         torch = dependency("torch")
         # 默认不改旧读取方式；请求不能覆盖模型配置里的线程上限。
-        iterator = (
-            iter_video_frames(request, selected=indices, decoder_threads=decoder_threads)
-            if decoder_threads
-            else iter_video_frames(request, selected=indices)
-        )
+        decode_started = time.perf_counter()
+        if sampled_seek:
+            from .sampled_frames import iter_sampled_video_frames
+
+            iterator = iter_sampled_video_frames(request, indices, decoder_threads=decoder_threads)
+        else:
+            iterator = (
+                iter_video_frames(request, selected=indices, decoder_threads=decoder_threads)
+                if decoder_threads
+                else iter_video_frames(request, selected=indices)
+            )
         frames = [frame for _, frame in iterator]
+        self.last_metrics.update(sampled_seek=sampled_seek, sampled_frames=len(frames),
+                                 sample_decode_wall_s=time.perf_counter() - decode_started,
+                                 decoder_threads=decoder_threads)
         if not frames or any(frame.shape != frames[0].shape for frame in frames):
             raise BackendError("GeoCalib 共享内参要求采样帧尺寸一致")
         height, width = frames[0].shape[:2]

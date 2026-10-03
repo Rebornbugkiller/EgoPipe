@@ -41,7 +41,7 @@ def run(config_path, request_path, hands_path, audit_path, output, *, frames=8, 
     started, statistics, seen = time.monotonic(), None, 0
     previous = {}
     deadline = started + budget_seconds
-    report = {"status": "running", "candidate": "certified-gaussian-roi-v1", "gpu_model_calls": 0,
+    report = {"status": "running", "candidate": "certified-gaussian-roi-v2", "gpu_model_calls": 0,
               "result_cache_hits": 0, "reused_existing_detections": True, "trials": [], "arrays_equal": False,
               "scope": "CPU_crop_only", "crop_workers": 4, "default_enabled": False}
 

@@ -65,7 +65,12 @@ def build_report(root: str | Path) -> dict[str, Any]:
         reasons.append("存在失败会话，需处理后重新基准测试")
     if run["config"]["executor"] != "ray":
         reasons.append("本次为本地执行，不能作为两机 Ray 集群吞吐")
-    wall_hours = run.get("wall_hours", 0)
+    if run.get("failed_sources"):
+        reasons.append("存在源视频准备失败")
+    if run.get("termination_reason", "completed") != "completed":
+        reasons.append("本轮提前结束，仍有未完成或未启动工作")
+    wall_hours = (run["total_wall_s"] / 3600 if run.get("scheduler") == "long_video"
+                  else run.get("wall_hours", 0))
     if wall_hours <= 0:
         reasons.append("没有有效运行时长")
     video_hours = sum(r.get("video_hours", 0) for r in completed)
@@ -102,6 +107,13 @@ def build_report(root: str | Path) -> dict[str, Any]:
         + wall_hours * external_gpus,
         "scale_grade_session_counts": dict(grades),
         "quality": quality,
+        **({"source_status_counts": run["source_status_counts"],
+            "first_clip_latency_s": run["first_clip_latency_s"],
+            "tail_after_last_admission_s": run.get("tail_after_last_admission_s"),
+            "source_preparation": run.get("source_preparation", []),
+            "observed_video_hours_per_wall_hour": run["observed_video_hours_per_wall_hour"],
+            "contains_cached_work": run["contains_cached_work"],
+            "excluded_video_hours": run["excluded_video_hours"]} if run.get("scheduler") == "long_video" else {}),
         "production_forecast": {
             "eligible": not reasons,
             "ineligible_reasons": reasons,

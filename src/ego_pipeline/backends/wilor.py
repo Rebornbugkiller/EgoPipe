@@ -176,6 +176,12 @@ class WiLoRBackend:
         enabled = self.config.get("cooperative_feed", False)
         if type(enabled) is not bool:
             raise BackendError("cooperative_feed 必须是布尔值")
+        if type(self.config.get("crop_identity_candidate", False)) is not bool:
+            raise BackendError("crop_identity_candidate 必须是布尔值")
+        if type(self.config.get("crop_inplace_candidate", False)) is not bool:
+            raise BackendError("crop_inplace_candidate 必须是布尔值")
+        if self.config.get("crop_inplace_candidate", False) and not self.config.get("crop_identity_candidate", False):
+            raise BackendError("crop_inplace_candidate 需要同时启用 crop_identity_candidate")
         mode = request.get("feed_mode")
         if mode is not None and mode not in {"baseline", "candidate"}:
             raise BackendError("feed_mode 仅接受微基准 baseline/candidate")
@@ -244,6 +250,21 @@ class WiLoRBackend:
         progress.phase("main", "dependency_import")
         torch = dependency("torch")
         dataset_class = dependency("wilor.datasets.vitdet_dataset").ViTDetDataset
+        identity_stats = None
+        identity_enabled = self.config.get("crop_identity_candidate", False)
+        inplace_enabled = self.config.get("crop_inplace_candidate", False)
+        if identity_enabled:
+            from .crop_identity import identity_dataset_candidate
+            from .crop_memory import CropMemoryAuditError
+            from .crop_roi import AUDITED_FILTER_SOURCES
+
+            try:
+                dataset_class, identity_audit, identity_stats = identity_dataset_candidate(
+                    dataset_class, AUDITED_FILTER_SOURCES, **({"inplace": True} if inplace_enabled else {}),
+                )
+            except CropMemoryAuditError as exc:
+                raise BackendError(f"WiLoR 恒等裁切候选审计失败：{exc}") from exc
+            metrics["crop_identity_audit"] = identity_audit
         recursive_to = dependency("wilor.utils").recursive_to
         batch_size = int(self.config.get("batch_size", 32))
         if batch_size < 1:
@@ -321,12 +342,18 @@ class WiLoRBackend:
                        detector_batch_size=detector_batch, detector_fixed_size=fixed_size,
                        crop_capacity=capacity, frames=n, decoder_threads=decoder_threads,
                        decoder_flush_on_close=decoder_flush_on_close,
-                       decoder_thread_type="AUTO" if decoder_threads else "default")
+                       decoder_thread_type="AUTO" if decoder_threads else "default",
+                       crop_identity_candidate=identity_enabled,
+                       crop_inplace_candidate=inplace_enabled,
+                       crop_queue_wait_sum_s=0.0, result_to_cpu_sum_s=0.0)
 
-        def crop(dataset, item):
+        def crop(dataset, item, submitted_at=None):
             before = time.perf_counter()
             channel = f"crop-{threading.get_native_id()}"
             progress.phase(channel, "crop")
+            if submitted_at is not None:
+                with crop_lock:
+                    metrics["crop_queue_wait_sum_s"] += before - submitted_at
             try:
                 return dataset[item]
             except BaseException as exc:
@@ -413,12 +440,14 @@ class WiLoRBackend:
                         model_end.record()
                     params = prediction["pred_mano_params"]
                     progress.phase("gpu", "result_to_cpu")
+                    to_cpu_started = time.perf_counter()
                     result = (numpy(prediction["pred_keypoints_3d"]), numpy(prediction["pred_keypoints_2d"]),
                               numpy(params["global_orient"]).reshape(-1, 3, 3),
                               numpy(params["hand_pose"]).reshape(-1, 15, 3, 3),
                               numpy(params["betas"]).reshape(count, -1),
                               numpy(batch["box_center"]), numpy(batch["box_size"]).reshape(-1),
                               numpy(prediction["pred_cam"]))
+                    metrics["result_to_cpu_sum_s"] += time.perf_counter() - to_cpu_started
                     if model_end is not None:
                         model_end.synchronize()
                         feed_context.metrics["model_cuda_ms"] += model_start.elapsed_time(model_end)
@@ -546,10 +575,11 @@ class WiLoRBackend:
                     if feed:
                         lease = feed.budget.acquire(crop_item_bytes, feed_context.cancel)
                         crop_leases.append(lease)
-                        def bounded_crop(ds=dataset, item_index=item):
+                        submitted_at = time.perf_counter()
+                        def bounded_crop(ds=dataset, item_index=item, submitted=submitted_at):
                             if feed_context.cancel.is_set():
                                 raise BackendError("WiLoR 裁切已取消")
-                            value = crop(ds, item_index)
+                            value = crop(ds, item_index, submitted)
                             if byte_size(value) > crop_item_bytes:
                                 raise BackendError("WiLoR 裁切结果超过预留字节，拒绝无界队列")
                             return value
@@ -557,7 +587,9 @@ class WiLoRBackend:
                         pending.append(future)
                         submitted_crops.append(future)
                     else:
-                        pending.append(pool.submit(crop, dataset, item) if pool else crop(dataset, item))
+                        submitted_at = time.perf_counter() if pool else None
+                        pending.append(pool.submit(crop, dataset, item, submitted_at) if pool
+                                       else crop(dataset, item))
                     metadata.append((local_index, int(classes[selected_detection])))
                     metrics["peak_pending_crops"] = max(metrics["peak_pending_crops"], len(pending))
                     if len(pending) >= capacity:
@@ -634,6 +666,21 @@ class WiLoRBackend:
                 metrics["feed_peak_pinned_bytes"] = pinned.peak_pinned_bytes
             elif pool:
                 pool.shutdown(wait=True, cancel_futures=True)
+            if identity_stats is not None:
+                identity_snapshot = identity_stats.snapshot()
+                metrics.update(
+                    crop_identity_calls=identity_snapshot["identity_calls"],
+                    crop_inplace_calls=identity_snapshot.get("inplace_calls", 0),
+                    crop_gaussian_calls=identity_snapshot["gaussian_calls"],
+                    crop_fallback_calls=identity_snapshot["fallback_calls"],
+                    crop_identity_conversion_sum_s=identity_snapshot["identity_conversion_seconds"],
+                    crop_gaussian_sum_s=identity_snapshot["gaussian_seconds"],
+                    crop_positive_conversion_sum_s=identity_snapshot.get("positive_conversion_seconds", 0.0),
+                    crop_positive_filter_sum_s=identity_snapshot.get("positive_filter_seconds", 0.0),
+                    crop_positive_conversion_separately_measured=inplace_enabled,
+                    crop_warp_sum_s=identity_snapshot["warp_seconds"],
+                    crop_tensor_sum_s=identity_snapshot["tensor_seconds"],
+                )
             if not prefetch:
                 frames.close()
             metrics["decode_wait_s"] = prefetch.wait_s if prefetch else metrics["decode_work_s"]

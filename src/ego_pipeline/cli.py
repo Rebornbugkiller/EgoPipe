@@ -41,6 +41,12 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--port", type=int, default=8765)
     review.add_argument("--overlay", action="store_true", help="另存逐帧骨架和字幕 MP4，需要 review 依赖")
     review.add_argument("--font", help="叠加字幕使用的中文字体路径")
+    caption_review = sub.add_parser("caption-review", help="只用源视频和 captions.json 生成双语字幕回放")
+    caption_review.add_argument("--video", required=True, help="与字幕源 PTS 对应的视频")
+    caption_review.add_argument("--captions", required=True, help="源 PTS 时间轴上的 captions.json")
+    caption_review.add_argument("--output", required=True, help="回放目录")
+    caption_review.add_argument("--serve", action="store_true", help="在本机启动 HTTP 回放服务")
+    caption_review.add_argument("--port", type=int, default=8765)
     evaluation = sub.add_parser("evaluate", help="对齐时间轴后，与外部参考标注比较绝对误差")
     evaluation.add_argument("--kind", choices=("camera", "hands"), required=True)
     evaluation.add_argument("--prediction", required=True)
@@ -56,6 +62,18 @@ def _parser() -> argparse.ArgumentParser:
     smooth.add_argument("--config", help="仅时序参数的 JSON/YAML 文件")
     smooth.add_argument("--camera", help="可选 camera.npz，同时导出处理后的 57D NPZ/Parquet")
     return parser
+
+
+def _serve_review(output: str, port: int) -> None:
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(Path(output).resolve())),
+    )
+    print(f"回放地址：http://127.0.0.1:{port}，按 Ctrl+C 停止", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -98,7 +116,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"完成：成功 {result['succeeded']}，失败 {result['failed']}，缓存复用 {result['cached_tasks']}"
             )
             print(Path(args.output).resolve() / "latest-run.json")
-            return 1 if result["failed"] else 0
+            return 1 if (result["failed"] or result.get("failed_sources") or result.get("incomplete")
+                         or result.get("not_started") or result.get("termination_reason", "completed") != "completed") else 0
         elif args.command == "report":
             from .report import save_report
 
@@ -132,6 +151,12 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
             print(Path(args.output).resolve())
+        elif args.command == "caption-review":
+            from .review import create_caption_review
+
+            print(create_caption_review(args.video, args.captions, args.output))
+            if args.serve:
+                _serve_review(args.output, args.port)
         elif args.command == "review":
             from .review import create_review
 
@@ -148,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
                 calibration_path=result["task"]["inputs"]["calibration_path"],
                 output_dir=args.output,
                 synthetic=result.get("synthetic", False),
+                clip=provenance["session"].get("clip"),
             )
             print(path)
             if args.overlay:
@@ -162,21 +188,12 @@ def main(argv: list[str] | None = None) -> int:
                         captions_path=artifact(result, "captions"),
                         destination=Path(args.output) / "overlay.mp4",
                         font_path=args.font,
+                        clip=provenance["session"].get("clip"),
                         synthetic=result.get("synthetic", False),
                     )
                 )
             if args.serve:
-                server = http.server.ThreadingHTTPServer(
-                    ("127.0.0.1", args.port),
-                    functools.partial(
-                        http.server.SimpleHTTPRequestHandler, directory=str(Path(args.output).resolve())
-                    ),
-                )
-                print(f"回放地址：http://127.0.0.1:{args.port}，按 Ctrl+C 停止", flush=True)
-                try:
-                    server.serve_forever()
-                finally:
-                    server.server_close()
+                _serve_review(args.output, args.port)
         return 0
     except KeyboardInterrupt:
         print("已停止；成功任务下次运行会复用。", file=sys.stderr)

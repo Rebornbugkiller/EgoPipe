@@ -5,7 +5,7 @@ from __future__ import annotations
 import bisect
 import json
 import math
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -39,9 +39,108 @@ def _validate_timestamps(timestamps: list[float]) -> None:
         raise VideoError("视频 PTS 必须严格递增；发现重复或倒序 PTS")
 
 
-def index_video(path: str | Path, *, decoder_threads: int = 0) -> dict[str, Any]:
+MOTION_PRECHECK_DEFAULTS = {
+    "enabled": False,
+    "max_side": 160,
+    "min_static_s": 20.0,
+    "static_mean_absdiff": 0.5,
+    "static_max_absdiff": 4.0,
+    "motion_mean_absdiff": 2.0,
+    "motion_max_absdiff": 12.0,
+    "min_stddev": 2.0,
+    "max_gap_s": 0.25,
+}
+
+
+def validate_motion_precheck(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """预检阈值只用于候选报告；不能把低清像素静止当作没有有效动作。"""
+    if config is not None and not isinstance(config, Mapping):
+        raise ValueError("motion_precheck 必须是对象")
+    supplied = dict(config or {})
+    if set(supplied) - set(MOTION_PRECHECK_DEFAULTS):
+        raise ValueError(f"未知 motion_precheck 参数: {sorted(set(supplied) - set(MOTION_PRECHECK_DEFAULTS))}")
+    result = {**MOTION_PRECHECK_DEFAULTS, **supplied}
+    if type(result["enabled"]) is not bool:
+        raise ValueError("motion_precheck.enabled 必须是布尔值")
+    if type(result["max_side"]) is not int or not 8 <= result["max_side"] <= 512:
+        raise ValueError("motion_precheck.max_side 必须是 8 到 512 的整数")
+    for key in set(MOTION_PRECHECK_DEFAULTS) - {"enabled", "max_side"}:
+        value = result[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"motion_precheck.{key} 必须是有限正数")
+    if result["min_static_s"] < 20:
+        raise ValueError("motion_precheck.min_static_s 不能小于 20 秒")
+    for suffix in ("mean_absdiff", "max_absdiff"):
+        if result[f"static_{suffix}"] >= result[f"motion_{suffix}"]:
+            raise ValueError("静止候选阈值必须小于运动阈值")
+    return result
+
+
+class _MotionPrecheck:
+    """逐帧比较低清灰度，只保留前一张图和每帧状态，不保存 RGB 视频。"""
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = config
+        self.previous: np.ndarray | None = None
+        self.previous_stddev = 0.0
+        self.previous_time = 0.0
+        self.states: list[int] = []  # 0=候选静止，1=不确定，2=必须保留。
+
+    def add(self, frame: av.VideoFrame, timestamp: float) -> None:
+        scale = min(1.0, self.config["max_side"] / max(frame.width, frame.height))
+        gray = frame.reformat(width=max(1, round(frame.width * scale)),
+                              height=max(1, round(frame.height * scale)), format="gray").to_ndarray()
+        gray = gray.astype(np.int16)
+        stddev = float(np.std(gray))
+        state = 0 if stddev >= self.config["min_stddev"] else 1
+        if self.previous is not None:
+            delta = np.abs(gray - self.previous)
+            mean, maximum = float(np.mean(delta)), int(np.max(delta))
+            if mean >= self.config["motion_mean_absdiff"] or maximum >= self.config["motion_max_absdiff"]:
+                state = 2
+            elif (state == 1 or self.previous_stddev < self.config["min_stddev"]
+                  or timestamp - self.previous_time > self.config["max_gap_s"]
+                  or mean > self.config["static_mean_absdiff"] or maximum > self.config["static_max_absdiff"]):
+                state = 1
+            # 变化由两帧共同确定，两端都保护，避免一帧短动作落进静止区间。
+            self.states[-1] = max(self.states[-1], state)
+        self.states.append(state)
+        self.previous, self.previous_stddev, self.previous_time = gray, stddev, timestamp
+
+    def report(self, timestamps: list[float], end_s: float) -> dict[str, Any]:
+        states = self.states.copy()
+        start = 0
+        while start < len(states):
+            end = start + 1
+            while end < len(states) and states[end] == states[start]:
+                end += 1
+            interval_end = timestamps[end] if end < len(states) else end_s
+            if states[start] == 0 and (end - start < 2 or interval_end - timestamps[start] < self.config["min_static_s"]):
+                states[start:end] = [1] * (end - start)
+            start = end
+        labels = {0: "static_candidate", 1: "uncertain", 2: "keep"}
+        intervals = []
+        start = 0
+        while start < len(states):
+            end = start + 1
+            while end < len(states) and states[end] == states[start]:
+                end += 1
+            intervals.append({"frame_start": start, "frame_end": end, "start_s": timestamps[start],
+                              "end_s": timestamps[end] if end < len(states) else end_s,
+                              "state": labels[states[start]]})
+            start = end
+        return {"version": "ego.motion_precheck.v1", "parameters": dict(self.config),
+                "policy": "report_only_no_frame_removal", "intervals": intervals,
+                "counts": {label: states.count(code) for code, label in labels.items()}}
+
+
+def index_video(
+    path: str | Path, *, decoder_threads: int = 0, motion_precheck: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """解码建立准确索引；duration_s 是首帧开始至末帧结束的长度。"""
     validate_decoder_threads(decoder_threads)
+    motion_config = validate_motion_precheck(motion_precheck)
+    motion = _MotionPrecheck(motion_config) if motion_config["enabled"] else None
     source = Path(path).resolve()
     timestamps: list[float] = []
     last_duration = 0.0
@@ -61,6 +160,8 @@ def index_video(path: str | Path, *, decoder_threads: int = 0) -> dict[str, Any]
                 last_duration = float(duration * frame.time_base)
                 if frame.width != width or frame.height != height:
                     raise VideoError("同一视频内分辨率发生变化，请先按变化点拆分")
+                if motion is not None:
+                    motion.add(frame, timestamps[-1])
             _validate_timestamps(timestamps)
             declared_frames = getattr(stream, "frames", 0)
             if declared_frames and declared_frames != len(timestamps):
@@ -72,7 +173,7 @@ def index_video(path: str | Path, *, decoder_threads: int = 0) -> dict[str, Any]
                 raise VideoError("无法确定末帧持续时间")
             end_s = timestamps[-1] + last_duration
             duration_s = end_s - timestamps[0]
-            return {
+            result = {
                 "video_path": str(source),
                 "width": width,
                 "height": height,
@@ -84,6 +185,9 @@ def index_video(path: str | Path, *, decoder_threads: int = 0) -> dict[str, Any]
                 "fps": fps if fps > 0 else len(timestamps) / duration_s,
                 "time_base": str(stream.time_base),
             }
+            if motion is not None:
+                result["motion_precheck"] = motion.report(timestamps, end_s)
+            return result
     except (av.FFmpegError, OSError) as exc:
         raise VideoError(f"无法解析视频 {source.name}：{exc}") from exc
 

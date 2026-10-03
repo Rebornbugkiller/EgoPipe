@@ -52,7 +52,8 @@ def test_v2_requires_explicit_valid_identity():
 
 
 @pytest.mark.parametrize('field,old_value,new_value', [
-    ('decoder_threads', 0, 4), ('feed_crop_batches', 1, 2), ('decoder_flush_on_close', False, True)])
+    ('decoder_threads', 0, 4), ('feed_crop_batches', 1, 2), ('decoder_flush_on_close', False, True),
+    ('crop_identity_candidate', False, True)])
 def test_decoder_thread_count_changes_execution_only_in_v2(field, old_value, new_value):
     from ego_pipeline.task_identity import semantic_config
 

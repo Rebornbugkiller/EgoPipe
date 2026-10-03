@@ -10,6 +10,12 @@
 另有 `full_timestamps_s` 为完整视频时间轴，供 PyAV seek 后按 PTS 精确取帧。
 camera 任务总是完整序列；hands 任务为独立连续帧批次。
 
+显式开启长视频模式时，完整序列指本训练片段，片内 `frame_start` 从0开始。
+请求增加 `source_frame_offset` 定位源文件；`timestamps_s/full_timestamps_s` 仍是源 PTS，
+不减去片段开始时间。DROID 每片重新初始化地图，完整序列检查仍生效。
+输出增加源帧号及 `coordinate_scope=independent_clip`，相邻片段不可拼成连续世界轨迹。
+详见 [长视频接口](long-video.md)。
+
 calibration JSON：`camera` 包含 `width,height,fx,fy,cx,cy,distortion_model,distortion`；
 `source` 为 `provided` 或 `estimated`。双目还包含 `right_camera`、`stereo`（`T_left_right` 4×4、
 `baseline_m`、`synchronized`、`time_offset_s`）；IMU 包含 `imu`（`T_camera_imu`、`time_offset_s`、

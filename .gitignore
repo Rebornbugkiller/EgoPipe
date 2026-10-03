@@ -95,6 +95,8 @@ sample_sources.json
 !/scripts/benchmark_caption_budget.py
 !/scripts/benchmark_caption_preparation.py
 !/scripts/benchmark_crop_memory.py
+!/scripts/benchmark_crop_identity.py
+!/scripts/benchmark_crop_identity_gpu.py
 !/scripts/benchmark_crop_roi.py
 !/scripts/benchmark_crop_thp.py
 !/scripts/benchmark_crop_workers.py
@@ -137,6 +139,7 @@ sample_sources.json
 !/tests/test_audit_localized_environment.py
 !/tests/test_backends.py
 !/tests/test_benchmark_crop_memory.py
+!/tests/test_benchmark_crop_identity.py
 !/tests/test_benchmark_crop_roi.py
 !/tests/test_benchmark_crop_thp.py
 !/tests/test_benchmark_crop_workers.py
@@ -149,6 +152,7 @@ sample_sources.json
 !/tests/test_cluster_http.py
 !/tests/test_cluster_source_races.py
 !/tests/test_crop_memory.py
+!/tests/test_crop_identity.py
 !/tests/test_crop_roi.py
 !/tests/test_decoder_cleanup.py
 !/tests/test_decoder_threads.py
@@ -193,3 +197,35 @@ sample_sources.json
 !/tests/test_wilor_loading.py
 !/tests/test_wilor_prefetch.py
 !/tests/test_wilor_progress.py
+
+# 长视频虚拟切片、模型执行候选与有界实验工具。
+!/tests/test_long_video.py
+!/tests/test_long_video_failures.py
+!/tests/test_long_video_scheduler_guards.py
+!/tests/test_motion_precheck.py
+!/tests/test_video_segments.py
+!/tests/test_prepared_frames.py
+!/tests/test_sampled_frames.py
+!/tests/test_temporal_coefficients.py
+!/tests/test_crop_inplace.py
+!/tests/test_coarse_caption.py
+!/tests/test_benchmark_coarse_caption.py
+!/tests/test_benchmark_long_video.py
+!/tests/test_profile_wilor_gpu.py
+!/scripts/benchmark_coarse_caption.py
+!/scripts/benchmark_long_video.py
+!/scripts/profile_wilor_gpu.py
+!/scripts/start_caption_vllm.sh
+!/docs/long-video.md
+
+# Qwen 单目语义规划、双语动作标注与独立验收。
+!/configs/caption-embodied.json
+!/scripts/benchmark_embodied_caption.py
+!/tests/test_embodied_caption.py
+!/tests/test_embodied_scheduler.py
+!/tests/test_embodied_review.py
+!/tests/test_embodied_operators.py
+!/tests/test_embodied_benchmark.py
+!/scripts/verify_embodied_repair.py
+!/tests/test_verify_embodied_repair.py
+!/tests/test_start_caption_vllm.py

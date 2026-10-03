@@ -139,7 +139,7 @@ class StreamingExecutor:
 
     @staticmethod
     def kind(task: Task) -> str:
-        if task.stage == "caption":
+        if task.stage in {"caption_plan", "caption", "caption_export"}:
             if task.resources.gpus:
                 raise ValueError("流式 caption 客户端不能预留 GPU；GPU7 由独立服务持有")
             return "caption"

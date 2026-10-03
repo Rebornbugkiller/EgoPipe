@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -141,6 +142,8 @@ def _one_euro_rotations(
 
 
 def _local_windows(times: np.ndarray, window_s: float, order: int) -> list[tuple[int, int, np.ndarray]]:
+    coefficients = OrderedDict()
+    cache_enabled, probes, hits = True, 0, 0
     windows = []
     span = min(window_s, float(times[-1] - times[0]))
     for value in times:
@@ -154,7 +157,25 @@ def _local_windows(times: np.ndarray, window_s: float, order: int) -> list[tuple
         degree = min(order, hi - lo - 1)
         design = np.vander(centered / scale, N=degree + 1, increasing=True)
         # 第一行给出在中心时刻 t=0 的拟合值；显式使用真实时间，支持 VFR。
-        weights = np.linalg.pinv(design)[0]
+        # 只复用完整设计矩阵逐字节相同的系数，绝不舍入时间或按名义 FPS 套模板。
+        key = (design.dtype.str, design.shape, design.tobytes()) if cache_enabled else None
+        weights = coefficients.get(key) if cache_enabled else None
+        if weights is None:
+            weights = np.linalg.pinv(design)[0]
+            weights.flags.writeable = False
+            if cache_enabled:
+                coefficients[key] = weights
+                if len(coefficients) > 1024:
+                    coefficients.popitem(last=False)
+        elif cache_enabled:
+            hits += 1
+            coefficients.move_to_end(key)
+        if cache_enabled:
+            probes += 1
+            # 不规则时间轴通常没有复用；低命中时撤掉本段缓存及后续序列化开销。
+            if probes >= 256 and hits / probes < 0.05:
+                coefficients.clear()
+                cache_enabled = False
         windows.append((lo, hi, weights))
     return windows
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,6 +24,7 @@ from .common import (
     rectified_frame,
     timeline,
 )
+from .prepared_frames import PreparedFrameCache, cache_settings
 from .runtime_guards import gpu_execution_lock, prefetched
 
 DEFAULTS = {
@@ -107,7 +109,10 @@ class DroidBackend:
             decoder_threads = validate_decoder_threads(self.config.get("decoder_threads", 0))
         except ValueError as exc:
             raise BackendError(str(exc)) from exc
+        prepared_settings = cache_settings(self.config)
+        prepared_cache = None
         self.last_metrics = {
+            "prepared_frame_cache": prepared_settings is not None,
             "decoder_threads": decoder_threads,
             "decoder_thread_type": "AUTO" if decoder_threads else "default",
             "track_decode_work_s": 0.0, "track_prepare_work_s": 0.0,
@@ -137,7 +142,15 @@ class DroidBackend:
         )
 
         def stream(phase):
-            # 两遍都完整解码，线程设置只来自模型配置；请求不能临时改执行方式。
+            if phase == "terminate" and prepared_cache is not None:
+                for index, image, matrix in prepared_cache.replay():
+                    started = time.perf_counter()
+                    tensor = torch.as_tensor(image).permute(2, 0, 1)[None]
+                    intrinsics_tensor = torch.as_tensor(matrix)
+                    metrics[f"{phase}_prepare_work_s"] += time.perf_counter() - started
+                    yield index, tensor, intrinsics_tensor
+                return
+            # 默认两遍完整解码；候选仅将首遍最终预处理输入保存给第二遍。
             frames = iter(iter_video_frames(request, decoder_threads=decoder_threads)
                           if decoder_threads else iter_video_frames(request))
             try:
@@ -152,7 +165,10 @@ class DroidBackend:
                     started = time.perf_counter()
                     image = rectified_frame(frame, camera)
                     image = cv2.resize(image, (resized[1], resized[0]))[: cropped[0], : cropped[1]]
-                    tensor = torch.as_tensor(np.ascontiguousarray(image)).permute(2, 0, 1)[None]
+                    image = np.ascontiguousarray(image)
+                    if prepared_cache is not None:
+                        prepared_cache.append(index, times[index], image, adjusted)
+                    tensor = torch.as_tensor(image).permute(2, 0, 1)[None]
                     matrix = torch.as_tensor(adjusted.copy())
                     metrics[f"{phase}_prepare_work_s"] += time.perf_counter() - started
                     metrics[f"{phase}_decoded_frames"] += 1
@@ -194,36 +210,45 @@ class DroidBackend:
         }
         if int(args["buffer"]) <= int(args["warmup"]) + TRAJECTORY_FILL_BATCH:
             raise BackendError("DROID buffer 必须大于 warmup + 16，以容纳完整轨迹回填")
-        with gpu_execution_lock(self.config):
-            droid = ResidentDroid(SimpleNamespace(**args))
+        cache_context = (PreparedFrameCache(times, **prepared_settings)
+                         if prepared_settings is not None else nullcontext())
         try:
-            with prefetched(stream("track"), int(self.config.get("frame_prefetch", 2))) as frames:
-                for index, image, matrix in timed_frames(frames, "track"):
-                    if int(droid.video.counter.value) >= int(args["buffer"]) - TRAJECTORY_FILL_BATCH:
-                        raise SampleRejected('droid_buffer_capacity',
-                            "DROID 关键帧 buffer 将占用轨迹回填预留的 16 帧；"
-                            "增大 buffer 后重跑完整视频。不能拼接独立 SLAM 分块"
-                        )
-                    call_started = time.perf_counter()
-                    with gpu_execution_lock(self.config):
-                        droid.track(index, image, intrinsics=matrix)
-                    metrics["track_call_wall_s"] += time.perf_counter() - call_started
-            if int(droid.video.counter.value) < int(args["warmup"]):
-                raise SampleRejected('droid_insufficient_keyframes',
-                                     "DROID 有效关键帧不足，无法初始化；视频过短、静止或纹理不足")
-            with prefetched(stream("terminate"), int(self.config.get("frame_prefetch", 2))) as frames:
-                call_started = time.perf_counter()
+            with cache_context as prepared_cache:
                 with gpu_execution_lock(self.config):
-                    poses = droid.terminate(timed_frames(frames, "terminate"))
-                metrics["terminate_call_wall_s"] = time.perf_counter() - call_started
-            post_started = time.perf_counter()
-            track = trajectory_to_track(poses, times)
-            track.extras["inference_intrinsics_fx_fy_cx_cy"] = adjusted
-            track.extras["inference_image_size_hw"] = np.asarray(cropped)
-            metrics["geometry_work_s"] = time.perf_counter() - post_started
-            write_started = time.perf_counter()
-            path = save_camera_track(output_path(request, "camera.npz"), track)
-            metrics["write_wall_s"] = time.perf_counter() - write_started
-            return {"camera": str(path)}
+                    droid = ResidentDroid(SimpleNamespace(**args))
+                try:
+                    with prefetched(stream("track"), int(self.config.get("frame_prefetch", 2))) as frames:
+                        for index, image, matrix in timed_frames(frames, "track"):
+                            if int(droid.video.counter.value) >= int(args["buffer"]) - TRAJECTORY_FILL_BATCH:
+                                raise SampleRejected('droid_buffer_capacity',
+                                    "DROID 关键帧 buffer 将占用轨迹回填预留的 16 帧；"
+                                    "增大 buffer 后重跑完整视频。不能拼接独立 SLAM 分块"
+                                )
+                            call_started = time.perf_counter()
+                            with gpu_execution_lock(self.config):
+                                droid.track(index, image, intrinsics=matrix)
+                            metrics["track_call_wall_s"] += time.perf_counter() - call_started
+                    if prepared_cache is not None:
+                        prepared_cache.seal()
+                    if int(droid.video.counter.value) < int(args["warmup"]):
+                        raise SampleRejected('droid_insufficient_keyframes',
+                                             "DROID 有效关键帧不足，无法初始化；视频过短、静止或纹理不足")
+                    with prefetched(stream("terminate"), int(self.config.get("frame_prefetch", 2))) as frames:
+                        call_started = time.perf_counter()
+                        with gpu_execution_lock(self.config):
+                            poses = droid.terminate(timed_frames(frames, "terminate"))
+                        metrics["terminate_call_wall_s"] = time.perf_counter() - call_started
+                    post_started = time.perf_counter()
+                    track = trajectory_to_track(poses, times)
+                    track.extras["inference_intrinsics_fx_fy_cx_cy"] = adjusted
+                    track.extras["inference_image_size_hw"] = np.asarray(cropped)
+                    metrics["geometry_work_s"] = time.perf_counter() - post_started
+                    write_started = time.perf_counter()
+                    path = save_camera_track(output_path(request, "camera.npz"), track)
+                    metrics["write_wall_s"] = time.perf_counter() - write_started
+                    return {"camera": str(path)}
+                finally:
+                    del droid
         finally:
-            del droid
+            if prepared_cache is not None:
+                metrics.update(prepared_cache.metrics)

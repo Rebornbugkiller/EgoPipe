@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -21,6 +22,7 @@ from .geometry import (
     load_camera_track,
     load_hand_track,
     quality_summary,
+    save_camera_track,
     save_hand_track,
     write_57d_parquet,
 )
@@ -29,6 +31,21 @@ from .store import TaskStore, write_json
 
 def _read(path: str) -> Any:
     return json.loads(Path(path).read_text())
+
+
+def _caption_metrics(value: dict[str, Any]) -> dict[str, Any]:
+    """只汇总本阶段实际调用；不把上游成本再计一次。"""
+    costs = value.get("costs", {})
+    result = {key: costs[key] for key in ("added_requests", "added_frames", "http_seconds", "wall_seconds")
+              if key in costs}
+    usages = [row["usage"] for row in costs.get("calls", []) if isinstance(row.get("usage"), dict)]
+    counts = {key: [row[key] for row in usages if isinstance(row.get(key), (int, float))
+                    and not isinstance(row[key], bool) and math.isfinite(row[key]) and row[key] >= 0]
+              for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    result["token_usage"] = ({key: sum(values) if values else None for key, values in counts.items()}
+                             if any(counts.values()) else None)
+    result["needs_review"] = value.get("needs_review", False)
+    return result
 
 
 def _slice_extras(extras: dict[str, np.ndarray], start: int, end: int, size: int) -> dict[str, np.ndarray]:
@@ -299,7 +316,7 @@ class OperatorRunner:
         key = (source, fingerprint)
         with self.initialization_lock:
             cached = self.local_paths.get(key)
-            if cached is not None:
+            if cached is not None and Path(cached).is_file():
                 return cached
             # 同源只做一次本地准备；不同源的慢复制不持有总初始化锁。
             if not hasattr(self, "_video_locks"):
@@ -308,6 +325,9 @@ class OperatorRunner:
         with lock:
             with self.initialization_lock:
                 cached = self.local_paths.get(key)
+                if cached is not None and not Path(cached).is_file():
+                    self.local_paths.pop(key, None)
+                    cached = None
             if cached is None:
                 cached = stage_local(source, fingerprint, self.config.get("cache_dir"))
                 with self.initialization_lock:
@@ -335,6 +355,8 @@ class OperatorRunner:
     def _request(self, task: Task, output: Path) -> dict[str, Any]:
         session = task.inputs["session"]
         index = self._index(task)
+        if task.stage == "caption_export" and task.inputs.get("source_index_path"):
+            index = _read(task.inputs["source_index_path"])
         start, end = task.inputs.get("frame_start", 0), task.inputs.get("frame_end", index["frame_count"])
         request = {
             **session,
@@ -352,6 +374,18 @@ class OperatorRunner:
         }
         if "window" in task.inputs:
             request["window"] = task.inputs["window"]
+        for key in ("caption_plan_path", "caption_paths", "caption_clip", "caption_context_failures"):
+            if key in task.inputs:
+                request[key] = task.inputs[key]
+        if task.stage in {"caption_plan", "caption", "caption_export"}:
+            request["source_fingerprints"] = task.inputs.get("fingerprints", {})
+            request["source_fingerprint"] = task.inputs.get("fingerprints", {}).get("video_path")
+            request["checkpoint_dir"] = str(self.store.directory(task.key) / "checkpoints")
+            request["seam_checkpoint_dir"] = str(self.store.root / "caption-seams" /
+                                                  task.upstream.get("caption_plan", task.key))
+        if session.get("clip"):
+            request["source_frame_offset"] = (0 if task.stage == "caption_export"
+                and task.inputs.get("source_index_path") else session["clip"]["frame_start"])
         if session.get("right_video_path"):
             source = session["right_video_path"]
             fp = task.inputs["fingerprints"]["right_video_path"]
@@ -364,6 +398,14 @@ class OperatorRunner:
         stage, cfg = task.stage, task.config
         session = task.inputs["session"]
         if stage == "index":
+            if cfg.get("backend") == "virtual":
+                from .video_segments import segment_index
+
+                index = segment_index(_read(task.inputs["source_index_path"]), session["clip"])
+                write_json(output / "index.json", index)
+                return {"index": str(output / "index.json")}, {
+                    "frame_count": index["frame_count"], "virtual": True, "decoded_frames": 0,
+                }
             from .decoding import validate_decoder_threads
 
             decoder_threads = validate_decoder_threads(cfg.get("decoder_threads", 0))
@@ -371,7 +413,10 @@ class OperatorRunner:
             video = self._video(task)
             prepare_seconds = time.perf_counter() - prepare_started
             decode_started = time.perf_counter()
-            index = index_video(video, decoder_threads=decoder_threads) if decoder_threads else index_video(video)
+            index_options = {"decoder_threads": decoder_threads} if decoder_threads else {}
+            if cfg.get("motion_precheck"):
+                index_options["motion_precheck"] = cfg["motion_precheck"]
+            index = index_video(video, **index_options)
             index["video_path"] = session["video_path"]
             if session.get("right_video_path"):
                 right = (index_video(session["right_video_path"], decoder_threads=decoder_threads)
@@ -421,6 +466,17 @@ class OperatorRunner:
             }, metrics
         request = self._request(task, output)
         name = cfg["backend"]
+        if stage in {"caption_plan", "caption_export"}:
+            from .embodied_caption import CaptionPlanner, export_embodied, is_embodied
+
+            if name != "vllm" or not is_embodied(cfg):
+                raise ValueError("语义字幕阶段需要 embodied_v2/vllm 配置")
+            if stage == "caption_export":
+                artifacts = export_embodied(request, cfg)
+                return artifacts, {"backend": name, **_caption_metrics(_read(artifacts["captions"]))}
+            planner = CaptionPlanner(cfg)
+            artifacts = planner.run(request)
+            return artifacts, {"backend": name, **_caption_metrics(_read(artifacts["caption_plan"]))}
         if stage == "calibration" and session.get("calibration_path"):
             calibration = _read(session["calibration_path"])
             from .validation import validate_calibration
@@ -452,8 +508,9 @@ class OperatorRunner:
         elif key not in self.backends:
             if stage == "caption" and name == "vllm":
                 from .caption import VLLMCaptioner
+                from .embodied_caption import EmbodiedCaptioner, is_embodied
 
-                self.backends[key] = VLLMCaptioner(cfg)
+                self.backends[key] = (EmbodiedCaptioner(cfg) if is_embodied(cfg) else VLLMCaptioner(cfg))
             else:
                 from .backends import get_backend
 
@@ -462,6 +519,8 @@ class OperatorRunner:
             backend = self.backends[key]
             artifacts = backend.run(request)
             metrics.update(getattr(backend, "last_metrics", {}))
+            if stage == "caption" and cfg.get("mode") == "embodied_v2":
+                metrics.update(_caption_metrics(_read(artifacts["captions"])))
         if stage == "camera":
             track = load_camera_track(artifacts["camera"]).validate()
             if not np.array_equal(track.timestamps_s, request["timestamps_s"]):
@@ -490,6 +549,15 @@ class OperatorRunner:
             raise ValueError(f"{stage} 使用 imported，但清单未提供对应文件")
         if stage == "camera":
             track = load_camera_track(source).validate()
+            if request.get("clip"):
+                start, end = request["clip"]["frame_start"], request["clip"]["frame_end"]
+                track = replace(track, timestamps_s=track.timestamps_s[start:end],
+                    positions=track.positions[start:end], rotations=track.rotations[start:end],
+                    valid=track.valid[start:end], segment_ids=track.segment_ids[start:end],
+                    extras=_slice_extras(track.extras, start, end, len(track.timestamps_s)))
+                if not np.array_equal(track.timestamps_s, request["timestamps_s"]):
+                    raise ValueError("导入的相机片段时间轴与源区间不一致")
+                return {"camera": str(save_camera_track(output / "camera.npz", track))}
             if not np.array_equal(track.timestamps_s, request["timestamps_s"]):
                 raise ValueError("导入的相机时间轴与视频不一致")
             path = output / "camera.npz"
@@ -497,9 +565,12 @@ class OperatorRunner:
             return {"camera": str(path)}
         if stage == "hands":
             hands = load_hand_track(source).validate()
-            if not np.array_equal(hands.timestamps_s, request["full_timestamps_s"]):
+            offset = request.get("source_frame_offset", 0)
+            full = (hands.timestamps_s[offset:request["clip"]["frame_end"]]
+                    if request.get("clip") else hands.timestamps_s)
+            if not np.array_equal(full, request["full_timestamps_s"]):
                 raise ValueError("导入的手部时间轴与视频不一致")
-            start, end = request["frame_start"], request["frame_end"]
+            start, end = offset + request["frame_start"], offset + request["frame_end"]
             sliced = replace(
                 hands,
                 timestamps_s=hands.timestamps_s[start:end],
@@ -514,6 +585,14 @@ class OperatorRunner:
         if stage == "caption":
             value = _read(source)
             index = self._index(task)
+            if isinstance(value, dict) and value.get("schema_version") == "embodied.caption.v2":
+                from .embodied_caption import validate_embodied_document
+
+                parsed = validate_embodied_document(value, require_coverage=True,
+                    start_s=index["start_s"], end_s=index["end_s"])
+                path = output / "captions.json"
+                write_json(path, parsed)
+                return {"captions": str(path)}
             # 导入格式采用视频绝对 PTS。先转成窗口相对时间再复用严格校验。
             segments = value.get("segments", value) if isinstance(value, dict) else value
             relative = [
@@ -546,6 +625,12 @@ class OperatorRunner:
             _read(task.inputs["hand_temporal_provenance_path"]) if temporal_path else {"enabled": False}
         )
         data = export_57d(camera, hands)
+        clip = task.inputs["session"].get("clip")
+        if clip:
+            data["source_frame_indices"] = np.arange(clip["frame_start"], clip["frame_end"], dtype=np.int64)
+            data["clip_id"] = np.array(clip["clip_id"])
+            data["source_id"] = np.array(clip["source_id"])
+            data["coordinate_scope"] = np.array("independent_clip")
         labels = output / "labels.npz"
         np.savez_compressed(labels, **data)
         parquet = write_57d_parquet(
@@ -555,13 +640,41 @@ class OperatorRunner:
                 "session_id": task.session_id,
                 "upstream": task.upstream,
                 "code_version": task.code_version,
+                **({"clip": clip} if clip else {}),
             },
         )
         hand_path = save_hand_track(output / "hands.npz", hands)
         extra_artifacts = {}
         if temporal_path:
             extra_artifacts["hands_raw"] = str(save_hand_track(output / "hands_raw.npz", raw_hands))
-        captions = merge_captions(task.inputs["caption_paths"], output / "captions.json")
+        if task.inputs.get("caption_export_path"):
+            captions = str(output / "captions.json")
+            shutil.copyfile(task.inputs["caption_export_path"], captions)
+        else:
+            captions = merge_captions(task.inputs["caption_paths"], output / "captions.json",
+                                      **({"source_id": clip["source_id"]} if clip else {}))
+        if clip:
+            from .long_video import project_captions
+
+            write_json(captions, project_captions(_read(captions), clip))
+        caption_value = _read(captions)
+        if task.inputs.get("caption_plan_path") and "tasks" not in caption_value:
+            plan = _read(task.inputs["caption_plan_path"])
+            caption_value.update({key: plan[key] for key in (
+                "tasks", "task_description_zh", "task_description_en")})
+            write_json(captions, caption_value)
+        if "tasks" in caption_value:
+            task_document = {
+                "schema_version": "embodied.tasks.v1",
+                "time_reference": "source_pts_seconds",
+                "tasks": caption_value["tasks"],
+                "task_description_zh": caption_value.get("task_description_zh", ""),
+                "task_description_en": caption_value.get("task_description_en", ""),
+            }
+            if clip:
+                task_document["clip"] = clip
+            write_json(output / "tasks.json", task_document)
+            extra_artifacts["tasks"] = str(output / "tasks.json")
         quality = quality_summary(camera, hands)
         quality["synthetic"] = "synthetic" in task.inputs["session"].get("tags", [])
         quality["scale_grade"] = (

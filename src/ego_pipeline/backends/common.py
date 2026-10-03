@@ -127,6 +127,9 @@ def iter_video_frames(
     if type(decoder_flush_on_close) is not bool:
         raise BackendError("decoder_flush_on_close 必须是布尔值")
     times, start, end = timeline(request)
+    source_offset = request.get("source_frame_offset", 0)
+    if type(source_offset) is not int or source_offset < 0:
+        raise BackendError("source_frame_offset 必须为非负整数")
     av = dependency("av")
     path = local_file(request["video_path"], "video_path")
     count = 0
@@ -140,7 +143,7 @@ def iter_video_frames(
             configure_decoder(stream, decoder_threads)
             if stream.time_base is None:
                 raise BackendError("视频没有 time_base")
-            if start:
+            if start or source_offset:
                 container.seek(
                     math.floor(times[0] / float(stream.time_base)), stream=stream, backward=True, any_frame=False
                 )

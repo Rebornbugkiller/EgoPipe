@@ -483,6 +483,175 @@ def test_caption_unhealthy_generation_has_bounded_wait_and_cleanup_before_restar
     assert all(process.poll() == -15 for process in processes)
 
 
+def test_ready_service_is_periodically_checked_and_temporary_failure_does_not_restart():
+    manager, clock, state, _, processes = recovery_fixture(duration_s=300)
+    checks, healthy = [], True
+
+    def health():
+        checks.append(clock.time())
+        return healthy
+
+    manager.health = health
+    manager.tick()
+    ready_at = state["caption_generations"][0]["ready_at"]
+    for _ in range(4):
+        clock.sleep(1)
+        assert manager.tick() is False
+    assert checks == [1000]
+    healthy = False
+    clock.sleep(1)
+    manager.tick()
+    assert checks == [1000, 1005]
+    for _ in range(4):
+        clock.sleep(5)
+        manager.tick()
+    assert manager.ready and len(processes) == 1  # 繁忙 20 秒仍不杀服务。
+    healthy = True
+    clock.sleep(5)
+    manager.tick()
+    row = state["caption_generations"][0]
+    assert row["consecutive_health_failures"] == 0 and "unhealthy_since" not in row
+    assert row["ready_at"] == ready_at  # 不把每次巡检误记成重新就绪。
+    healthy = False
+    clock.sleep(5)
+    manager.tick()
+    assert row["consecutive_health_failures"] == 1 and row["unhealthy_since"] == 1035
+    assert state["caption_restarts"] == 0
+
+
+def test_ready_service_needs_failure_count_and_duration_before_recovery():
+    manager, clock, state, actions, processes = recovery_fixture(duration_s=300)
+    manager.tick()
+    manager.health = lambda: False
+    clock.sleep(5)
+    manager.tick()
+    clock.sleep(30)
+    manager.tick()
+    assert len(processes) == 1  # 即使超过宽限，只有两次观测也不能直接重启。
+    clock.sleep(5)
+    manager.tick()
+    assert len(processes) == 2 and state["caption_restarts"] == 1
+    row = state["caption_generations"][0]
+    assert row["failure_reason"] == "continuous_health_failure"
+    assert row["consecutive_health_failures"] == 3
+    assert [kind for kind, _, _ in actions] == ["launch", "cleanup", "launch"]
+
+
+def cache_thread_traceback(exception="AssertionError: Expected a cached item for mm_hash=sample-hash"):
+    return ("(EngineCore_DP0 pid=101) Exception in thread Thread-2 (process_input_sockets):\n"
+            "(EngineCore_DP0 pid=101) Traceback (most recent call last):\n"
+            "(EngineCore_DP0 pid=101)   File \"/vllm/core.py\", line 42, in process_input_sockets\n"
+            "(EngineCore_DP0 pid=101)     receive_inputs()\n"
+            f"(EngineCore_DP0 pid=101) {exception}\n")
+
+
+@pytest.mark.parametrize("exception,kind", [
+    ("AssertionError: Expected a cached item for mm_hash=sample-hash", "multimodal_cache_thread_failure"),
+    ("RuntimeError: transport is closed", "uncaught_input_thread"),
+])
+def test_uncaught_input_thread_failure_recovers_even_while_http_health_is_200(tmp_path, exception, kind):
+    manager, _, state, _, processes = recovery_fixture()
+    mod = module()
+    path = tmp_path / "caption.log"
+    path.write_text("")
+    manager.log_path = lambda name: tmp_path / f"{name}.log"
+    manager.log_monitor = mod.CaptionFatalLogMonitor(path)
+    manager.tick()
+    assert manager.ready
+    path.write_text(cache_thread_traceback(exception))
+    manager.tick()  # 无需等下一次 HTTP 巡检，线程已经明确死亡。
+    assert len(processes) == 2 and not manager.ready
+    row = state["caption_generations"][0]
+    assert row["failure_reason"] == "fatal_service_thread"
+    assert row["last_health_status"] == "healthy"
+    assert row["fatal_log_evidence"]["kind"] == kind
+    assert row["fatal_log_evidence"]["log_path"] == str(path)
+
+
+@pytest.mark.parametrize("text", [
+    "HTTP/1.1 500 Internal Server Error\nAssertionError: Expected a cached item for mm_hash=sample\n",
+    "Traceback (most recent call last):\nAssertionError: Expected a cached item for mm_hash=sample\n",
+    'INFO request contains "Exception in thread Thread-2 (process_input_sockets):"\n',
+    "Exception in thread metrics_writer:\nTraceback (most recent call last):\nOSError: log unavailable\n",
+])
+def test_request_failures_and_unrelated_background_threads_do_not_kill_service(tmp_path, text):
+    path = tmp_path / "caption.log"
+    path.write_text(text)
+    monitor = module().CaptionFatalLogMonitor(path)
+    assert monitor.poll() is None
+
+
+def test_log_scans_are_bounded_incremental_and_keep_split_tracebacks(tmp_path):
+    mod = module()
+    path = tmp_path / "caption.log"
+    trace = cache_thread_traceback().encode()
+    start = trace.index(b"Traceback") + 4
+    prefix = b"ordinary log\n" * 10000
+    # 让 traceback 跨 64 KiB 读取边界，避免只扫描尾部把前半栈丢掉。
+    prefix = prefix[:mod.CaptionFatalLogMonitor.read_limit - start - 1] + b"\n"
+    path.write_bytes(prefix + trace)
+    monitor = mod.CaptionFatalLogMonitor(path)
+    assert monitor.poll() is None
+    assert monitor.offset == monitor.last_read_bytes == 64 * 1024
+    evidence = monitor.poll()
+    assert evidence["kind"] == "multimodal_cache_thread_failure"
+    assert monitor.offset == path.stat().st_size and monitor.last_read_bytes < 64 * 1024
+    assert monitor.poll() is None and monitor.last_read_bytes == 0
+    with path.open("ab") as stream:
+        stream.write(b"x" * (3 * 64 * 1024))
+    for _ in range(3):
+        assert monitor.poll() is None
+        assert monitor.last_read_bytes == 64 * 1024 and len(monitor.partial) <= monitor.line_limit
+
+
+def test_restart_never_rescans_old_generation_fatal_or_partial_traceback(tmp_path):
+    manager, _, state, _, processes = recovery_fixture()
+    mod = module()
+    path = tmp_path / "caption.log"
+    path.write_text(cache_thread_traceback())
+    manager.log_path = lambda name: tmp_path / f"{name}.log"
+    manager.log_monitor = mod.CaptionFatalLogMonitor(path)
+    manager.tick()
+    assert len(processes) == 2
+    replacement = tmp_path / "caption-restart-1.log"
+    replacement.write_text("AssertionError: Expected a cached item for mm_hash=old-tail\n")
+    manager.tick()
+    assert manager.ready and len(processes) == 2
+    assert state["caption_generations"][1]["log_scanned_bytes"] == replacement.stat().st_size
+    assert "fatal_log_evidence" not in state["caption_generations"][1]
+
+
+def test_thread_failures_keep_two_restart_limit_and_original_deadline(tmp_path):
+    manager, clock, state, _, processes = recovery_fixture(duration_s=300)
+    mod = module()
+    manager.log_path = lambda name: tmp_path / f"{name}.log"
+    manager.log_monitor = mod.CaptionFatalLogMonitor(tmp_path / "caption.log")
+    deadline = manager.deadline
+    for generation in range(3):
+        manager.tick()
+        assert manager.ready
+        name = state["caption_generations"][generation]["name"]
+        (tmp_path / f"{name}.log").write_text(cache_thread_traceback())
+        clock.sleep(1)
+        manager.tick()
+        assert manager.deadline == deadline
+    assert manager.terminal and state["caption_recovery_status"] == "exhausted"
+    assert len(processes) == 3 and state["caption_restarts"] == 2
+    assert manager.tick() is False
+
+
+def test_deadline_precedes_fatal_log_restart(tmp_path):
+    manager, clock, state, _, processes = recovery_fixture(duration_s=5)
+    path = tmp_path / "caption.log"
+    manager.log_monitor = module().CaptionFatalLogMonitor(path)
+    manager.tick()
+    path.write_text(cache_thread_traceback())
+    clock.sleep(5)
+    manager.tick()
+    assert manager.terminal and state["caption_recovery_status"] == "deadline"
+    assert len(processes) == 1 and state["caption_restarts"] == 0
+
+
 def test_default_caption_startup_timeout_is_480_seconds():
     mod = module()
     state = {}
@@ -727,8 +896,8 @@ def test_component_tree_excludes_driver_other_generation_and_reused_pid(monkeypa
 
 
 @pytest.mark.parametrize("seconds, driver_duration, expected", [(100, 5, "finished"),
-    (100, 8, "caption_unavailable"), (8, 100, "deadline")])
-def test_supervisor_keeps_driver_during_recovery_then_stops_on_terminal_or_deadline(
+    (100, 8, "finished"), (8, 100, "deadline"), (20, 100, "deadline")])
+def test_supervisor_keeps_driver_during_recovery_and_exhaustion_until_driver_done_or_deadline(
         tmp_path, monkeypatch, seconds, driver_duration, expected):
     mod = module()
     identity = sys.modules["overnight_benchmark"].ProcessIdentity
@@ -805,18 +974,15 @@ def test_supervisor_keeps_driver_during_recovery_then_stops_on_terminal_or_deadl
     assert len(driver_cleanups) == 1
     if expected == "finished":
         assert driver_cleanups[0][2] == 0  # driver 自然完成，不是被 caption 失败清理。
-        assert state["caption_recovery_status"] == "starting"
+        assert state["caption_recovery_status"] == ("exhausted" if driver_duration >= 6 else "starting")
         assert state["driver_finished_at"] == 1000 + driver_duration
-    elif expected == "caption_unavailable":
-        assert state["stop_reason"] == "caption_unavailable"
-        assert state["caption_terminal_status"] == "exhausted" and state["caption_was_ready"] is True
-        assert driver_cleanups[0][1] == 1006
-        assert driver_cleanups[0][2] is None  # 终态发生时 driver 未完成，最终已有清理负责停止。
-        assert driver.poll() == -15
-        assert state["finished_at"] < state["deadline"] - 25
     else:
         assert driver_cleanups[0][1] >= state["deadline"] - min(25, seconds / 4)
         assert state["finished_at"] <= state["deadline"]
+    if seconds > 8 and driver_duration >= 6:
+        assert state["caption_terminal_status"] == "exhausted" and state["caption_was_ready"] is True
+        assert state["caption_unavailable_at"] == 1006  # 后续循环不重置首次耗尽时间。
+        assert "stop_reason" not in state
 
 
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux /proc identity and real process cleanup")
@@ -897,7 +1063,7 @@ def test_resource_sampler_does_not_scan_process_tree(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('terminal,was_ready', [('exhausted', False), ('cleanup_blocked', False),
                                                ('exhausted', True), ('cleanup_blocked', True)])
-def test_supervisor_caption_terminal_stops_driver_without_waiting_for_clock(tmp_path, monkeypatch, terminal, was_ready):
+def test_supervisor_only_unsafe_caption_cleanup_stops_driver_immediately(tmp_path, monkeypatch, terminal, was_ready):
     mod = module()
     identity = sys.modules['overnight_benchmark'].ProcessIdentity
     clock, processes, cleaned = FakeClock(), {}, []
@@ -935,7 +1101,7 @@ def test_supervisor_caption_terminal_stops_driver_without_waiting_for_clock(tmp_
             return True
 
     def popen(argv, **kwargs):
-        value = FakeProcess(100 + len(processes))
+        value = FakeProcess(100 + len(processes), clock, clock.time() + 2 if argv == ['driver'] else float('inf'), 0)
         value.name = argv[0]
         processes[value.pid] = value
         return value
@@ -943,13 +1109,22 @@ def test_supervisor_caption_terminal_stops_driver_without_waiting_for_clock(tmp_
     def cleanup(process, tree, **kwargs):
         assert set(tree.known) == {process.pid}
         cleaned.append(process.name)
-        process.returncode = -15
+        if process.poll() is None:
+            process.returncode = -15
         return {'verified_stopped': True, 'actions': [], 'remaining': []}
 
-    def unexpected_sleep(_):
-        pytest.fail('caption终态应立即清理，不靠推进时钟等截止')
+    original_sleep = clock.sleep
 
-    monkeypatch.setattr(clock, 'sleep', unexpected_sleep)
+    def checked_sleep(seconds):
+        assert terminal == 'exhausted', '身份清理未确认时应立即停止，不能继续运行'
+        observed = json.loads((root / 'state.json').read_text())
+        assert observed['status'] == 'running'
+        assert observed['caption_recovery_status'] == observed['caption_terminal_status'] == 'exhausted'
+        assert observed['caption_unavailable_at'] == observed['started_at']
+        assert processes[101].poll() is None  # 几何所属 driver 在分支失败后继续运行。
+        original_sleep(seconds)
+
+    monkeypatch.setattr(clock, 'sleep', checked_sleep)
     monkeypatch.setattr(mod, 'time', clock)
     monkeypatch.setattr(mod, 'RoundProcessTree', FakeTree)
     monkeypatch.setattr(mod, 'ResourceSampler', FakeSampler)
@@ -972,10 +1147,16 @@ def test_supervisor_caption_terminal_stops_driver_without_waiting_for_clock(tmp_
     artifact.write_text('already committed')
     args = SimpleNamespace(run_root=str(root), seconds=900, command_json=str(tmp_path / 'driver.json'),
                            service_command_json=str(tmp_path / 'caption.json'), health_url='http://unused')
-    assert mod.supervise(args) == 1
+    assert mod.supervise(args) == (0 if terminal == 'exhausted' else 1)
     state = json.loads((root / 'state.json').read_text())
-    assert state['stop_reason'] == 'caption_unavailable' and state['status'] == 'caption_unavailable'
+    if terminal == 'exhausted':
+        assert state['status'] == 'finished' and 'stop_reason' not in state
+        assert state['finished_at'] == state['started_at'] + 2
+        assert processes[101].returncode == 0
+    else:
+        assert state['stop_reason'] == 'caption_unavailable' and state['status'] == 'caption_unavailable'
+        assert state['finished_at'] == state['started_at']  # 身份不明时不推进时钟等截止。
+        assert processes[101].returncode == -15
     assert state['caption_terminal_status'] == terminal and state['caption_was_ready'] is was_ready
-    assert state['finished_at'] == state['started_at']  # 测试中时钟完全没有推进。
     assert state['owned_processes_stopped'] and cleaned == ['driver', 'caption']
     assert artifact.read_text() == 'already committed'

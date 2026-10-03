@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import av
@@ -60,6 +61,7 @@ def render_overlay(
     destination: str | Path,
     font_path: str | Path | None = None,
     synthetic: bool = False,
+    clip: dict | None = None,
 ) -> str:
     """逐帧投影 21 点；保留原始帧间隔，输出播放时间从零开始，不包含音频。"""
     from PIL import Image, ImageDraw
@@ -71,6 +73,10 @@ def render_overlay(
     camera, hands = load_camera_track(camera_path), load_hand_track(hands_path)
     if not len(camera.timestamps_s) or not np.array_equal(camera.timestamps_s, hands.timestamps_s):
         raise GeometryError("相机与手必须包含精确一致的非空时间轴")
+    if clip is not None and (clip.get("start_s") != float(camera.timestamps_s[0])
+            or clip.get("frame_end", 0) - clip.get("frame_start", 0) != len(camera.timestamps_s)
+            or clip.get("coordinate_scope") != "independent_clip"):
+        raise GeometryError("叠加片段来源与轨迹不一致")
     projection = _projection(_json(calibration_path), _probe_video(source))
     if not projection["enabled"]:
         raise GeometryError(projection["notice"])
@@ -120,10 +126,17 @@ def render_overlay(
             panel_height = (maximum_caption_lines + len(legend) + 1) * line_height + 16
             output.height = (stream.height + panel_height + 1) // 2 * 2
             first_pts = None
+            if clip:
+                decoded.seek(math.floor(clip["start_s"] / float(stream.time_base)),
+                             stream=stream, backward=True, any_frame=False)
             for frame in decoded.decode(stream):
                 if frame.pts is None or frame.time_base is None:
                     raise GeometryError("源视频缺少 PTS")
                 timestamp = float(frame.pts * frame.time_base)
+                if clip and timestamp < camera.timestamps_s[0]:
+                    continue
+                if clip and count == len(hands.timestamps_s):
+                    break
                 if count >= len(hands.timestamps_s) or abs(timestamp - hands.timestamps_s[count]) > 1e-9:
                     raise GeometryError("视频帧与标注时间戳不一致，停止导出")
                 if first_pts is None:
@@ -190,6 +203,7 @@ def render_overlay(
                 "source_pts_start_s": float(hands.timestamps_s[0]),
                 "audio_included": False,
                 "synthetic": synthetic,
+                "clip": clip,
                 "timestamps": "source frame intervals preserved; playback starts at zero",
                 "note": "逐帧模型投影预览；不是 3D 精度验证。原始数据在 NPZ/Parquet 中。",
             },

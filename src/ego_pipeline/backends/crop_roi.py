@@ -143,6 +143,18 @@ def gaussian_for_patch(image, *, sigma, channel_axis, preserve_range, center_x, 
     x0, y0, x1, y1 = rectangle
     statistics.record(calls=1, full_frame_pixels=height * width, gaussian_radius_sum=radius)
 
+    # 半径为 0 时 SciPy 的核只有一个权重 1，Gaussian 的结果就是
+    # skimage 先做的 uint8 -> float64 转换。此时不需要支持域 mask，
+    # 也不需要再进一次 SciPy；后面的正式 warp 仍使用原图坐标和原矩阵。
+    if radius == 0:
+        result = image.astype(np.float64, copy=True)
+        statistics.record(
+            identity_calls=1,
+            identity_conversion_pixels=height * width,
+            wall_seconds=time.perf_counter() - started,
+        )
+        return result
+
     def fallback(reason):
         statistics.record(fallback_calls=1, **{f"fallback_{reason}": 1})
         result = gaussian(image, sigma=sigma, channel_axis=channel_axis, preserve_range=preserve_range)
@@ -211,8 +223,9 @@ def roi_dataset_candidate(dataset_class: type, expected_filter_sources: dict):
     candidate.__defaults__, candidate.__kwdefaults__ = original.__defaults__, original.__kwdefaults__
     new_class = type("CertifiedRoiViTDetDataset", (dataset_class,), {"__getitem__": candidate, "__module__": __name__})
     source_only = {key: value for key, value in original_audit.items() if "sha256" in key}
-    return new_class, {"candidate": "certified-gaussian-roi-v1", "default_enabled": False,
+    return new_class, {"candidate": "certified-gaussian-roi-v2", "default_enabled": False,
                        "official_source": source_only, "filter_sources": filter_audit,
                        "mask_dtype": "float64", "fallback_is_reported": True,
+                       "radius_zero_fastpath": "uint8_to_float64_identity",
                        "unchanged": ["copy", "sigma", "truncate=4", "nearest", "float64", "original warp matrix",
                                      "full frame coordinates", "flip", "normalization", "batch/model"]}, statistics
