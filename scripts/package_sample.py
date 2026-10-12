@@ -24,6 +24,9 @@ def main():
     destination = Path(args.output).resolve()
     destination.mkdir(parents=True, exist_ok=False)
     provenance = json.loads(Path(artifact(result, "provenance")).read_text())
+    # 长视频切出来的片段首帧 PTS 通常不为 0，必须把 clip 一起交给回放页，
+    # 否则 create_review 的「轨迹首帧必须等于源视频首帧」校验会直接拒掉尾部片段。
+    clip = provenance["session"].get("clip")
     sources = {
         "source.mp4": provenance["session"]["video_path"],
         "camera.npz": result["task"]["inputs"]["camera_path"],
@@ -42,6 +45,7 @@ def main():
         calibration_path=destination / "calibration.json",
         output_dir=destination / "review",
         synthetic=result.get("synthetic", False),
+        clip=clip,
     )
     # 便携包用相对视频引用，避免 ZIP 或 Windows 解包破坏符号链接。
     link = destination / "review/source.mp4"
@@ -60,6 +64,9 @@ def main():
         "code_version": provenance["code_version"],
         "models": stages,
         "synthetic": result.get("synthetic", False),
+        # 有 clip 时，camera/hands 的时间轴只覆盖源视频的 [start_s, end_s)，
+        # 回放页据此定位；这是局部坐标片段，不与相邻片段连续。
+        "clip": clip,
         "sha256": {name: file_digest(destination / name) for name in sources},
         "note": "独立模型预测样例；只保留样例相对文件名，未包含原视频目录或运行日志。",
     }
