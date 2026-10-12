@@ -60,8 +60,12 @@ streaming:
 cp configs/production-2gpu.json.template configs/production-2gpu.json
 # 替换 /REPLACE_WITH_PROJECT_ROOT 等为现场实际路径
 
-# 2. 准备各模型的独立环境配置（含确定性开关，见 determinism.md）
-#    configs/independent-geocalib.json / independent-droid.json / independent-wilor.json
+# 2. 准备各模型的独立环境配置，模板按名字引用这三个文件：
+#    configs/independent-geocalib.json  需要 repo_path / weights / model_revision
+#    configs/independent-droid.json     再加上 buffer / target_pixels
+#    configs/independent-wilor.json     再加上 detector_weights / model_config /
+#                                       mano_dir / mano_mean_params / batch_size
+#    字段含义和取值见 models.md；确定性开关（seed / deterministic）在这里开
 
 # 3. 显式指定卡，卡数必须等于 geometry_slots
 CUDA_VISIBLE_DEVICES=0,1 python -m ego_pipeline run \
@@ -69,6 +73,8 @@ CUDA_VISIBLE_DEVICES=0,1 python -m ego_pipeline run \
   --config configs/production-2gpu.json \
   --output /path/to/runs/<实验名>
 ```
+
+第 2 步的三个文件不在仓库里（白名单只放行了模板），每个现场按自己的路径和权重指纹写一份。`model_revision` 必须记录上游 commit 和权重指纹，否则换权重后缓存会被错误复用，详见[模型接入](models.md)。
 
 模板本身不写确定性开关——`seed` 和 `deterministic` 属于各模型自己的配置，放在第 2 步的 `independent-*.json` 里。两者的取舍和约 25% 的开销见[产物可复现性](determinism.md)。注意开关会进入任务键，改动会让已有缓存整体失效。
 
