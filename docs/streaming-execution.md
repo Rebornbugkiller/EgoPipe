@@ -18,6 +18,62 @@ streaming:
 
 也可用 `admission_deadline_epoch`、`deadline_epoch` 指定绝对 Unix 时间。相对和绝对时间同时配置时取较早截止。真实压测仍由独立监督器执行两小时进程硬截止；Python 本地调试线程不能抢占正在进行的文件读取。
 
+## 生产配方：2 卡常驻
+
+`configs/production-2gpu.json.template` 是当前实测吞吐最好的一条配方，作为现场部署的起点。所有 `/REPLACE_WITH_*` 都是占位符，不表示路径已存在；照 `configs/h20-research.yaml` 的约定替换成现场实际路径后再用。
+
+关键取值：
+
+| 项 | 值 | 为什么 |
+|---|---|---|
+| `streaming.geometry_slots` | 2 | 硬约束：必须**严格等于** Ray 可见 GPU 数，否则启动即 `ValueError` |
+| `budget.gpu_count` | 2 | 与上面保持一致，报告口径才对得上 |
+| `scheduler` | `streaming` | 一个任务完成就推进所属视频，不等整轮 barrier |
+| 三阶段 `backend` | `resident_command` | 模型常驻，免掉每任务重新加载权重 |
+| `long_video.enabled` | `true` | kaiwang 平均 20 分钟长视频必须开，否则短片切分失效 |
+
+`resident_command` 的接法见[常驻模型服务](resident-model-services.md)；每个阶段仍用各自的独立 Python 环境（`.wilor-venv` / `.droid-venv`），环境隔离不变。
+
+### 实测吞吐
+
+同一份 3 条视频输入、同样 2 张卡，四种接法对照：
+
+| 配置 | 墙钟 | 吞吐（视频小时/墙钟小时） | 相对提速 | hands 阶段耗时 |
+|---|---:|---:|---:|---:|
+| 单卡 `command` | 1324 s | 0.477 | 1.00× | 761 s |
+| 2 卡 `command` | 680 s | 0.927 | 1.95× | 768 s |
+| **2 卡 `resident`** | **413 s** | **1.529** | **3.21×** | **227 s** |
+| 2 卡 `cooperative_feed` | 539 s | 1.171 | 2.46× | 899 s |
+
+常驻是这套输入下最快的一档。`cooperative_feed`（唯一允许一个槽跑两个任务的开关）反而更慢：hands 阶段从 227 s 涨到 899 s，两个任务抢一张卡的开销超过并行带来的收益。它需要 `detector_batch_size=1`、`crop_workers=4` 才成立，本仓库不再维护对应配置。
+
+⚠️ 上表**没有开**确定性开关。开启 `seed` + `deterministic` 后会慢约 25%，这一档从 413 s / 1.53 降到约 510 s / 1.21。拿这组数字和别处的对照比较前，先确认确定性开关是同一状态。
+
+### 为什么"多开"卡在卡数上
+
+`geometry_slots` 严格绑定 Ray 可见 GPU 数，而每个几何 Actor 终生持有 `num_gpus=1`。**一个槽 = 一张卡 = 同一时刻一个任务。** 想多开只能加卡：8 张卡就把 `geometry_slots` 写成 8。软件层面没有绕过的办法，`cooperative_feed` 是唯一例外且已证明不划算。
+
+### 现场部署步骤
+
+```bash
+# 1. 复制模板，替换占位符
+cp configs/production-2gpu.json.template configs/production-2gpu.json
+# 替换 /REPLACE_WITH_PROJECT_ROOT 等为现场实际路径
+
+# 2. 准备各模型的独立环境配置（含确定性开关，见 determinism.md）
+#    configs/independent-geocalib.json / independent-droid.json / independent-wilor.json
+
+# 3. 显式指定卡，卡数必须等于 geometry_slots
+CUDA_VISIBLE_DEVICES=0,1 python -m ego_pipeline run \
+  --manifest /path/to/sessions.jsonl \
+  --config configs/production-2gpu.json \
+  --output /path/to/runs/<实验名>
+```
+
+模板本身不写确定性开关——`seed` 和 `deterministic` 属于各模型自己的配置，放在第 2 步的 `independent-*.json` 里。两者的取舍和约 25% 的开销见[产物可复现性](determinism.md)。注意开关会进入任务键，改动会让已有缓存整体失效。
+
+`configs/*` 在 `.gitignore` 里是白名单制，只有模板被跟踪；替换好的现场配置（含绝对路径）留在本机，不提交。
+
 ## 实际依赖
 
 ```text

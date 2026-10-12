@@ -75,6 +75,7 @@ sample_sources.json
 /configs/*
 !/configs/demo.yaml
 !/configs/hand-temporal-120ms.json
+!/configs/production-2gpu.json.template
 
 /docs/*
 !/docs/backend-contract.md

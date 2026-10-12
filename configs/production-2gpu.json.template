@@ -1,0 +1,181 @@
+{
+  "executor": "ray",
+  "scheduler": "streaming",
+  "ray_address": null,
+  "ray_temp_dir": "/tmp/ego-ray",
+  "ray_num_cpus": 26,
+  "ray_object_store_gb": 4,
+  "max_in_flight": 8,
+  "max_retries": 1,
+  "hand_chunk_frames": 900,
+  "session_batch_size": 1,
+  "forecast_min_video_hours": 100,
+  "long_video": {
+    "enabled": true,
+    "target_s": 120,
+    "max_s": 300,
+    "hand_chunk_s": 15,
+    "max_split_depth": 2,
+    "source_slots": 2,
+    "motion_precheck": {
+      "enabled": true
+    }
+  },
+  "streaming": {
+    "active_sessions": 8,
+    "in_flight": 8,
+    "geometry_slots": 2,
+    "geometry_stage_slots": {},
+    "geometry_priority_stages": [],
+    "cpu_slots": 8,
+    "fingerprint_slots": 2,
+    "cpu_budget": 26,
+    "stop_admission_after_s": null,
+    "deadline_after_s": null,
+    "admission_deadline_epoch": null,
+    "deadline_epoch": null
+  },
+  "budget": {
+    "gpu_count": 2,
+    "target_video_hours": 10000,
+    "days": 30,
+    "reserve_fraction": 0.2
+  },
+  "stages": {
+    "calibration": {
+      "repo_path": "/REPLACE_WITH_GEOCALIB_REPOSITORY",
+      "weights": "/REPLACE_WITH_GEOCALIB_CHECKPOINT",
+      "model_revision": "GeoCalib-97b8968e7798a66bf04fcf791fb535624241bda7",
+      "sample_frames": 8,
+      "device": "cuda",
+      "camera_model": "pinhole",
+      "backend": "resident_command",
+      "argv": [
+        "/REPLACE_WITH_WILOR_ENV/bin/python",
+        "-m",
+        "ego_pipeline.backends.bridge",
+        "--backend",
+        "geocalib",
+        "--config",
+        "/REPLACE_WITH_PROJECT_ROOT/configs/independent-geocalib.json",
+        "--request",
+        "{request}",
+        "--response",
+        "{response}"
+      ],
+      "cwd": "/REPLACE_WITH_PROJECT_ROOT",
+      "env": {
+        "PYTHONPATH": "/REPLACE_WITH_PROJECT_ROOT/src",
+        "PYTHONNOUSERSITE": "1",
+        "OMP_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TMPDIR": "/tmp/ego-tmp"
+      },
+      "timeout_s": 1800,
+      "resources": {
+        "cpus": 4,
+        "gpus": 1,
+        "memory_gb": 16,
+        "gpu_memory_gb": 24
+      },
+      "startup_timeout_s": 300,
+      "shutdown_timeout_s": 10,
+      "decoder_threads": 4
+    },
+    "camera": {
+      "repo_path": "/REPLACE_WITH_DROID_REPOSITORY",
+      "weights": "/REPLACE_WITH_PROJECT_ROOT/checkpoints/droid/droid.pth",
+      "buffer": 1024,
+      "target_pixels": 196608,
+      "model_revision": "DROID-2dfd39f0dcad44012ca7bbb8aa70b55edbfa9c99-torch2.9.0-cu128-SM80",
+      "backend": "resident_command",
+      "argv": [
+        "/REPLACE_WITH_DROID_ENV/bin/python",
+        "-m",
+        "ego_pipeline.backends.bridge",
+        "--backend",
+        "droid",
+        "--config",
+        "/REPLACE_WITH_PROJECT_ROOT/configs/independent-droid.json",
+        "--request",
+        "{request}",
+        "--response",
+        "{response}"
+      ],
+      "cwd": "/REPLACE_WITH_PROJECT_ROOT",
+      "env": {
+        "PYTHONPATH": "/REPLACE_WITH_PROJECT_ROOT/src",
+        "PYTHONNOUSERSITE": "1",
+        "OMP_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TMPDIR": "/tmp/ego-tmp"
+      },
+      "timeout_s": 3600,
+      "resources": {
+        "cpus": 4,
+        "gpus": 1,
+        "memory_gb": 24,
+        "gpu_memory_gb": 32
+      },
+      "startup_timeout_s": 300,
+      "shutdown_timeout_s": 10,
+      "decoder_threads": 4
+    },
+    "hands": {
+      "repo_path": "/REPLACE_WITH_WILOR_REPOSITORY",
+      "weights": "/REPLACE_WITH_WILOR_CHECKPOINT",
+      "detector_weights": "/REPLACE_WITH_WILOR_DETECTOR_CHECKPOINT",
+      "model_config": "/REPLACE_WITH_WILOR_MODEL_CONFIG",
+      "mano_dir": "/REPLACE_WITH_AUTHORIZED_MANO_DIRECTORY",
+      "mano_mean_params": "/REPLACE_WITH_MANO_MEAN_PARAMS",
+      "model_revision": "WiLoR-fcb911312a38fa8badd30d9656a167485d61b8f9+weights-99fe3d7acff8104ecca1055df7467709506c2fa6",
+      "device": "cuda",
+      "batch_size": 16,
+      "detection_threshold": 0.3,
+      "rescale_factor": 2.0,
+      "ambiguous_detection": "reject",
+      "max_projection_rmse_px": 25,
+      "backend": "resident_command",
+      "argv": [
+        "/REPLACE_WITH_WILOR_ENV/bin/python",
+        "-m",
+        "ego_pipeline.backends.bridge",
+        "--backend",
+        "wilor",
+        "--config",
+        "/REPLACE_WITH_PROJECT_ROOT/configs/independent-wilor.json",
+        "--request",
+        "{request}",
+        "--response",
+        "{response}"
+      ],
+      "cwd": "/REPLACE_WITH_PROJECT_ROOT",
+      "env": {
+        "PYTHONPATH": "/REPLACE_WITH_PROJECT_ROOT/src",
+        "PYTHONNOUSERSITE": "1",
+        "OMP_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "TMPDIR": "/tmp/ego-tmp"
+      },
+      "timeout_s": 1800,
+      "resources": {
+        "cpus": 4,
+        "gpus": 1,
+        "memory_gb": 16,
+        "gpu_memory_gb": 24
+      },
+      "startup_timeout_s": 300,
+      "shutdown_timeout_s": 10,
+      "decoder_threads": 4,
+      "crop_workers": 8,
+      "prefetch_frames": 2,
+      "double_buffer": true,
+      "decoder_flush_on_close": true
+    }
+  },
+  "index_decoder_threads": 4,
+  "resident_policy": {
+    "reserve_fraction": 0.2,
+    "max_services": 3
+  }
+}
