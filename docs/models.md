@@ -36,6 +36,7 @@ calibration:
   weights: /models/geocalib/pinhole.tar
   device: cuda
   sample_frames: 8
+  seed: 12345          # 可选；固定后焦距可复现，见 determinism.md
 
 hands:
   backend: wilor
@@ -58,6 +59,7 @@ camera:
   weights: /models/droid/droid.pth
   buffer: 1024
   target_pixels: 196608
+  deterministic: true  # 可选；开了位姿可复现，慢约 25%，见 determinism.md
 ```
 
 ### WiLoR 的坐标处理

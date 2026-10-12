@@ -207,3 +207,4 @@ sample_sources.json
 !/scripts/benchmark_long_video.py
 !/scripts/profile_wilor_gpu.py
 !/docs/long-video.md
+!/docs/determinism.md

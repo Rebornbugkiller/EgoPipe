@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -384,3 +385,52 @@ def test_real_video_slice_seeks_and_checks_original_pts(tmp_path):
     assert result[0][1].shape == (32, 32, 3)
     with pytest.raises(BackendError, match="PTS"):
         list(iter_video_frames({**req, "timestamps_s": [times[2], times[3] + 0.001, times[4]]}))
+
+
+def test_droid_deterministic_only_when_configured(tmp_path, monkeypatch):
+    """开 deterministic 时设 CUBLAS 工作区并启用确定算法；不开就完全不动。"""
+    from ego_pipeline.backends import droid
+
+    weights = tmp_path / "droid.pth"
+    weights.write_bytes(b"local-only")
+    calls = []
+
+    class Model:
+        def __init__(self, args):
+            self.video = SimpleNamespace(counter=SimpleNamespace(value=0))
+            self.load_weights(args.weights)
+
+        def load_weights(self, name):
+            self.net = object()
+
+        def track(self, index, image, intrinsics):
+            self.video.counter.value += 1
+
+        def terminate(self, stream):
+            for _ in stream:
+                pass
+            return np.array([[i, 0, 0, 0, 0, 0, 1] for i in range(3)])
+
+    torch = fake_torch()
+    torch.use_deterministic_algorithms = lambda flag, **kwargs: calls.append(("algorithms", flag, kwargs))
+    modules = {
+        "droid": SimpleNamespace(Droid=Model),
+        "torch": torch,
+        "cv2": SimpleNamespace(resize=lambda image, size: np.zeros((size[1], size[0], 3), dtype=np.uint8)),
+    }
+    monkeypatch.setattr(droid, "dependency", lambda name: modules[name])
+    monkeypatch.setattr(
+        droid, "iter_video_frames", lambda req: ((i, np.zeros((100, 100, 3), np.uint8)) for i in range(3))
+    )
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+
+    droid.DroidBackend({"weights": str(weights), "warmup": 1, "buffer": 32}).run(request(tmp_path))
+    assert calls == [], "未配置 deterministic 时不应改动全局算法开关"
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+
+    droid.DroidBackend(
+        {"weights": str(weights), "warmup": 1, "buffer": 32, "deterministic": True}
+    ).run(request(tmp_path))
+    # warn_only 是刻意的：DROID 的 CUDA 扩展未必每个算子都有确定版 kernel。
+    assert calls == [("algorithms", True, {"warn_only": True})]
+    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"

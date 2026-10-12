@@ -149,3 +149,34 @@ def test_geocalib_still_rejects_wrong_pts_between_unselected_frames(tmp_path, mo
             "frame_end": len(timestamps), "output_dir": str(tmp_path / "output"),
         })
     assert calls == []
+
+
+def test_geocalib_seed_is_applied_only_when_configured(tmp_path, monkeypatch):
+    """给 seed 时推理前设种子；不给就完全不动全局随机状态。"""
+    video = tmp_path / "seeded.mp4"
+    timestamps = make_video(video, False)
+    weights = tmp_path / "weights.tar"
+    weights.write_bytes(b"cpu-test-placeholder")
+    calls = []
+    installed = {}
+    install_cpu_model(monkeypatch, calls)
+
+    torch = geocalib.dependency("torch")
+
+    def record(name):
+        def call(value):
+            installed[name] = value
+        return call
+
+    torch.manual_seed = record("manual_seed")
+    torch.cuda = SimpleNamespace(manual_seed_all=record("manual_seed_all"))
+
+    def request():
+        return {"video_path": str(video), "timestamps_s": timestamps, "frame_start": 0,
+                "frame_end": len(timestamps), "output_dir": str(tmp_path / "output")}
+
+    geocalib.GeoCalibBackend({"weights": str(weights), "device": "cpu"}).run(request())
+    assert installed == {}, "未配置 seed 时不应触碰全局随机状态"
+
+    geocalib.GeoCalibBackend({"weights": str(weights), "device": "cpu", "seed": 12345}).run(request())
+    assert installed == {"manual_seed": 12345, "manual_seed_all": 12345}
