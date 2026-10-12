@@ -80,6 +80,17 @@ CUDA_VISIBLE_DEVICES=0,1 python -m ego_pipeline run \
 
 `configs/*` 在 `.gitignore` 里是白名单制，只有模板被跟踪；替换好的现场配置（含绝对路径）留在本机，不提交。
 
+### 验收记录
+
+2026-10-12，2×A100、`CUDA_VISIBLE_DEVICES=0,1`、开启确定性开关，跑 kaiwang 2 条真实长视频（215 s / 215 s，切分为 4 个 120 s 片段）：
+
+```
+会话 4 成功 / 0 失败 / 0 未完成      任务 46，缓存复用 0
+墙钟 342 s                          观测吞吐 1.26 视频小时/墙钟小时
+帧数 12910，逐帧 57D 覆盖全部 1.0   手部无推断帧（inferred=0）
+尺度 camera=relative / hand=metric_estimated，两者不共通，符合约定
+```
+
 ## 实际依赖
 
 ```text
