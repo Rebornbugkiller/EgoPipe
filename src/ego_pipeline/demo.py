@@ -91,28 +91,12 @@ def generate_demo(directory: str | Path, seconds: int = 4, fps: int = 30) -> Pat
             }
         },
     )
-    write_json(
-        root / "captions.json",
-        {
-            "segments": [
-                {
-                    "start_s": 0,
-                    "end_s": seconds,
-                    "hand": "both",
-                    "action": "工程演示",
-                    "object": "合成手部点",
-                    "caption": "合成样例：双手点位左右移动，仅验证工程流程",
-                }
-            ]
-        },
-    )
     manifest = {
         "session_id": "synthetic-demo",
         "video_path": "synthetic.mp4",
         "calibration_path": "calibration.json",
         "imported_camera_path": "camera.npz",
         "imported_hands_path": "hands.npz",
-        "imported_captions_path": "captions.json",
         "tags": ["synthetic", "engineering-only"],
     }
     path = root / "sessions.jsonl"

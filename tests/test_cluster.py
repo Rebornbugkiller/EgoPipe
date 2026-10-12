@@ -43,8 +43,8 @@ def enqueue(c, count=1):
 def success(root: Path, sid: str = "session-0"):
     store = TaskStore(root)
     upstream = {}
-    for name in ("index", "calibration", "camera", "hands_0", "caption_0", "hand_temporal", "export"):
-        stage = "hands" if name.startswith("hands_") else "caption" if name.startswith("caption_") else name
+    for name in ("index", "calibration", "camera", "hands_0", "hand_temporal", "export"):
+        stage = "hands" if name.startswith("hands_") else name
         task = Task(sid, stage, {}, {"hand_temporal": {"enabled": True}} if stage == "export" else {}, dict(upstream))
         attempt, output = store.begin(task)
         path = output / "data.json"
@@ -62,7 +62,7 @@ def test_dynamic_fast_node_claims_more_than_static_half(controller):
     for _ in range(10):
         lease = c.start(c.claim("fast"))
         completed.append(lease.session_id)
-        c.fail(lease, "deterministic caption error")
+        c.fail(lease, "deterministic upstream error")
     assert len(set(completed)) == 10
     assert slow.session_id not in completed
     assert c.status()["counts"]["running"] == 1

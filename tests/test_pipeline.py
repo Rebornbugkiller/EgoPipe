@@ -15,7 +15,7 @@ from ego_pipeline.report import build_report, capacity_budget
 from ego_pipeline.store import TaskStore, artifact
 
 
-def test_end_to_end_resume_and_caption_only_invalidation(tmp_path):
+def test_end_to_end_resume_and_imported_asset_invalidation(tmp_path):
     manifest = generate_demo(tmp_path / "input", seconds=1)
     config = load_config()
     config["hand_chunk_frames"] = 11
@@ -30,13 +30,15 @@ def test_end_to_end_resume_and_caption_only_invalidation(tmp_path):
         assert labels["hand_inferred"][:, 0].sum() == 2
     second = run_pipeline(read_sessions(manifest), config, root, progress=lambda _: None)
     assert second["cached_tasks"] == second["task_count"]
-    captions = tmp_path / "input" / "captions.json"
-    value = json.loads(captions.read_text())
-    value["segments"][0]["caption"] = "更新的合成说明"
-    captions.write_text(json.dumps(value))
+    # 只改导入的手部预测：手部及其下游失效，索引和标定继续复用。
+    hands = tmp_path / "input" / "hands.npz"
+    with np.load(hands, allow_pickle=True) as loaded:
+        payload = {name: loaded[name] for name in loaded.files}
+    payload["valid"] = np.zeros_like(payload["valid"])
+    np.savez(hands, **payload)
     third = run_pipeline(read_sessions(manifest), config, root, progress=lambda _: None)
     assert third["succeeded"] == 1
-    assert third["cached_tasks"] == third["task_count"] - 2  # 仅 caption、export 失效。
+    assert 0 < third["cached_tasks"] < third["task_count"]  # 索引、标定等上游仍命中缓存。
     report = build_report(root)
     assert report["production_forecast"]["eligible"] is False
     assert report["production_forecast"]["projected_days_including_reserve"] is None

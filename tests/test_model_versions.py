@@ -29,7 +29,6 @@ def test_weights_and_uncommitted_upstream_code_change_version(tmp_path):
     assert "asset_fingerprints" not in config["hands"]
 
 
-@pytest.mark.parametrize("backend", ["vllm", "command"])
-def test_external_models_require_immutable_revision(backend):
+def test_external_command_models_require_immutable_revision():
     with pytest.raises(ValueError, match="model_revision"):
-        freeze_model_versions({"caption": {"backend": backend}})
+        freeze_model_versions({"camera": {"backend": "command"}})

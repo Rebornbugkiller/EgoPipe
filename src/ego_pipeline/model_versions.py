@@ -80,10 +80,6 @@ def freeze_model_versions(stages: dict[str, Any]) -> dict[str, Any]:
             )
             if head.returncode == 0:
                 assets["git_commit"] = head.stdout.strip()
-        if value.get("backend") == "vllm" and not value.get("model_revision"):
-            raise ValueError(
-                "vLLM 必须配置 model_revision（权重 commit 或本地内容指纹）；模型名称不能代替不可变版本"
-            )
         if value.get("backend") in {"command", "resident_command"} and not value.get("model_revision"):
             raise ValueError("command/resident_command 必须配置 model_revision，标识独立环境中的代码、权重和依赖版本")
         if "stereo" in value:

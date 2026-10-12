@@ -117,7 +117,7 @@ def main():
         "cuda_visible_devices": os.environ["CUDA_VISIBLE_DEVICES"],
         "gpu_peak_reserved_bytes": torch.cuda.max_memory_reserved(),
         "max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-        "note": "逐调用 CUDA 同步仅用于定位耗时；不是完整管线吞吐。GPU7上与空闲caption服务共存，需单独复核。",
+        "note": "逐调用 CUDA 同步仅用于定位耗时；不是完整管线吞吐。",
     }
     (output / "profile.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)

@@ -13,7 +13,6 @@ from typing import Any, Callable
 from .config import source_version
 from .contracts import Session, Task
 from .executor import make_executor
-from .media import caption_windows
 from .model_versions import freeze_model_versions
 from .store import artifact, write_json
 
@@ -21,9 +20,8 @@ from .store import artifact, write_json
 def run_pipeline(
     sessions: list[Session], config: dict[str, Any], root: str | Path, progress: Callable[[str], None] = print
 ) -> dict[str, Any]:
-    from .streaming import run_lock, run_streaming, validate_caption_inputs
+    from .streaming import run_lock, run_streaming
 
-    validate_caption_inputs(sessions, config)
     if config.get("long_video", {}).get("enabled"):
         from .long_video import run_long_video
 
@@ -46,15 +44,8 @@ def _run_barrier(
     if config.get("task_key_version", 1) == 2:
         from .task_identity import semantic_config
         config["_logical_stage_config"] = {name: semantic_config(value) for name, value in config["stages"].items()}
-    from .streaming import (
-        CAPTION_STAGES,
-        caption_gate_failure,
-        embodied_enabled,
-        make_caption_ready_gate,
-        make_task,
-    )
-    embodied = embodied_enabled(config)
-    caption_ready = make_caption_ready_gate()
+    from .streaming import make_task
+
     executor = make_executor(str(root), config)
     version = source_version()
     run_id = uuid.uuid4().hex
@@ -65,7 +56,6 @@ def _run_barrier(
         "config": config,
         "code_version": version,
         "sessions": {},
-        "caption_outputs": {},
         "task_count": 0,
         "cached_tasks": 0,
         "executed_video_hours": 0.0,
@@ -86,15 +76,7 @@ def _run_barrier(
         by_key: dict[str, Any] = {}
         for group in groups.values():
             progress(f"{group[0].stage}：{len(group)} 个任务")
-            gate_deadline = float(os.environ.get("EGO_CAPTION_GATE_DEADLINE", time.time() + 900))
-            while group[0].stage in CAPTION_STAGES and not caption_ready():
-                if caption_gate_failure() or time.time() >= gate_deadline:
-                    break
-                time.sleep(0.1)
-            results = (executor.map(group) if group[0].stage not in CAPTION_STAGES or caption_ready() else
-                       [{"task_key": t.key, "session_id": t.session_id, "stage": t.stage,
-                         "status": "failed", "error_type": "CaptionServiceUnavailable",
-                         "error": caption_gate_failure() or "字幕服务未在截止时间前就绪"} for t in group])
+            results = executor.map(group)
             for result in results:
                 by_key[result["task_key"]] = result
                 summary["task_count"] += 1
@@ -136,7 +118,6 @@ def _run_barrier(
                 return make_task(session_id, stage, context[session_id], config, version, extra)
 
             alive = list(context)
-            caption_alive = []
             for stage in ("index", "calibration", "camera"):
                 tasks = [make(session_id, stage) for session_id in alive]
                 next_alive = []
@@ -152,8 +133,6 @@ def _run_barrier(
                         context[sid]["index"] = json.loads(Path(context[sid]["index_path"]).read_text())
                     next_alive.append(sid)
                 alive = next_alive
-                if stage == "index":
-                    caption_alive = list(alive)
                 persist()
             hand_tasks = []
             for sid in alive:
@@ -195,69 +174,6 @@ def _run_barrier(
                     next_alive.append(sid)
                 alive = next_alive
                 persist()
-            if embodied:
-                plan_tasks = [make(sid, "caption_plan") for sid in caption_alive]
-                planned = []
-                for task, result in zip(plan_tasks, execute(plan_tasks)):
-                    sid = task.session_id
-                    if result["status"] != "succeeded":
-                        summary["sessions"][sid] = result
-                        continue
-                    context[sid]["caption_plan_path"] = artifact(result, "caption_plan")
-                    context[sid]["upstream"]["caption_plan"] = task.key
-                    context[sid]["windows"] = json.loads(Path(context[sid]["caption_plan_path"]).read_text())["windows"]
-                    planned.append(sid)
-                caption_alive = planned
-            else:
-                caption_alive = list(alive)
-            caption_tasks = []
-            for sid in caption_alive:
-                cfg = config["stages"]["caption"]
-                index = json.loads(Path(context[sid]["index_path"]).read_text())
-                if cfg["backend"] == "imported" and not embodied:
-                    caption_tasks.append(make(sid, "caption"))
-                else:
-                    windows = (context[sid]["windows"] if embodied else caption_windows(
-                        index, cfg["window_s"], cfg["overlap_s"], cfg["sample_fps"]))
-                    for window in windows:
-                        caption_tasks.append(
-                            make(
-                                sid,
-                                "caption",
-                                {
-                                    "window": window,
-                                    "frame_start": window["frame_start"],
-                                    "frame_end": window["frame_end"],
-                                },
-                            )
-                        )
-            failed_captions: set[str] = set()
-            for task, result in zip(caption_tasks, execute(caption_tasks)):
-                sid = task.session_id
-                if result["status"] != "succeeded":
-                    failed_captions.add(sid)
-                    summary["sessions"][sid] = result
-                    continue
-                context[sid].setdefault("caption_paths", []).append(artifact(result, "captions"))
-                suffix = task.inputs.get("window", {}).get("window_id", "imported")
-                context[sid]["upstream"][f"caption_{suffix}"] = task.key
-            caption_alive = [sid for sid in caption_alive if sid not in failed_captions]
-            if embodied:
-                caption_exports = [make(sid, "caption_export") for sid in caption_alive]
-                completed = []
-                for task, result in zip(caption_exports, execute(caption_exports)):
-                    sid = task.session_id
-                    summary["caption_outputs"][sid] = result
-                    if result["status"] != "succeeded":
-                        summary["sessions"][sid] = result
-                        continue
-                    context[sid]["caption_export_path"] = artifact(result, "captions")
-                    context[sid]["tasks_path"] = artifact(result, "tasks")
-                    context[sid]["upstream"]["caption_export"] = task.key
-                    completed.append(sid)
-                caption_alive = completed
-            alive = [sid for sid in alive if sid in caption_alive]
-            persist()
             export_tasks = [make(sid, "export") for sid in alive]
             for task, result in zip(export_tasks, execute(export_tasks)):
                 summary["sessions"][task.session_id] = result

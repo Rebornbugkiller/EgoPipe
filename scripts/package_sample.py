@@ -31,7 +31,6 @@ def main():
         "hands.npz": artifact(result, "hands"),
         "labels.npz": artifact(result, "labels"),
         "labels.parquet": artifact(result, "parquet"),
-        "captions.json": artifact(result, "captions"),
         "quality.json": artifact(result, "quality"),
     }
     for name, source in sources.items():
@@ -41,7 +40,6 @@ def main():
         camera_path=destination / "camera.npz",
         hands_path=destination / "hands.npz",
         calibration_path=destination / "calibration.json",
-        captions_path=destination / "captions.json",
         output_dir=destination / "review",
         synthetic=result.get("synthetic", False),
     )

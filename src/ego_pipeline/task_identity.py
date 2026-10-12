@@ -61,12 +61,9 @@ def identity_for(stage, current, config, cfg, extra):
     recipes = config.get("_logical_stage_config") or {
         name: semantic_config(value) for name, value in config["stages"].items()
     }
-    recipe_stage = "caption" if stage in {"caption_plan", "caption_export"} else stage
-    quality = recipes if stage == "export" else recipes.get(recipe_stage, {"backend": "pyav"})
+    quality = recipes if stage == "export" else recipes.get(stage, {"backend": "pyav"})
     if stage == "index" and (cfg.get("motion_precheck") or cfg.get("backend") == "virtual"):
         quality = semantic_config(cfg)
-    if stage == "caption" and extra and extra.get("window"):
-        quality = {**quality, "window": extra["window"]}
     interval = None
     if extra and "frame_start" in extra:
         interval = (int(extra["frame_start"]), int(extra["frame_end"]))

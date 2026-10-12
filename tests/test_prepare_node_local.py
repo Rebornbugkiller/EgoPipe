@@ -133,29 +133,6 @@ def test_prepared_config_is_accepted_by_actual_benchmark_validator(tmp_path, mon
     assert not (args[-2] / 'run-v1/benchmark').exists()
 
 
-def test_only_unchanged_original_prefix_of_vllm_runtime_log_can_be_excluded(tmp_path, monkeypatch):
-    asset = tmp_path / 'assets'
-    cache = asset / 'cache/vllm'
-    cache.mkdir(parents=True)
-    p = cache / 'usage.json'
-    row = dict(vllm_version='1', log_time=1, context='test', model_architecture='model', gpu_count=1)
-    content = (json.dumps({'uuid': 'old-heartbeat', 'log_time': 0}) + '\n' + json.dumps(row) + '\n').encode()
-    p.write_bytes(content)
-    manifest = {'assets': [{'target': 'cache/vllm', 'kind':'compiled-cache',
-                           'files':[{'path':'usage.json','size_bytes':len(content),'sha256':module.digest(p)}]}]}
-    (asset / 'source-manifest.json').write_text(json.dumps(manifest))
-    identity = module.hashlib.sha256(b'cache/vllmusage.json').hexdigest()
-    monkeypatch.setattr(module, 'APPEND_LOG_IDENTITIES', {identity: module.digest(p)})
-    p.write_bytes(content + (json.dumps(row) + '\n').encode())
-    _, report = module.verify_assets(asset)
-    assert report['asset_files_verified'] == 0
-    assert report['mutable_runtime_logs'][0]['original_prefix_matches']
-    assert report['mutable_runtime_logs'][0]['reused_in_new_runtime'] is False
-    p.write_bytes(content.replace(b'"log_time": 1', b'"log_time": 2') + content)
-    with pytest.raises(ValueError):
-        module.verify_assets(asset)
-
-
 def test_script_permission_matches_wheel_declaration(tmp_path):
     import zipfile
     root = tmp_path / 'assets'

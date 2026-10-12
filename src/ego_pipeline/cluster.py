@@ -162,8 +162,6 @@ def verify_export(output_root: Path, key: str, session_id: str) -> dict[str, Any
     required = {"index", "calibration", "camera"}
     if not required.issubset(deps) or not any(k.startswith("hands_") for k in deps):
         raise ClusterError("export 缺少完整几何上游")
-    if not any(k.startswith("caption_") for k in deps):
-        raise ClusterError("export 缺少 caption 上游")
     if export.config.get("hand_temporal", {}).get("enabled") and "hand_temporal" not in deps:
         raise ClusterError("export 缺少整会话去抖上游")
     return {"task_key": key, "attempt_id": result["attempt_id"], "verified_tasks": len(seen),

@@ -77,9 +77,6 @@ def build_report(root: str | Path) -> dict[str, Any]:
     minimum_hours = run["config"].get("forecast_min_video_hours", 100)
     if video_hours < minimum_hours:
         reasons.append(f"有效样本不足 {minimum_hours:g} 视频小时，只作短片联调记录")
-    external_gpus = run["config"].get("external_gpu_count", 0)
-    if run["config"]["stages"]["caption"].get("backend") == "vllm" and external_gpus < 1:
-        reasons.append("未声明外部 vLLM 服务实际占用的 GPU 数")
     throughput = video_hours / wall_hours if not reasons and video_hours else None
     budget = run["config"]["budget"]
     days = (
@@ -102,9 +99,7 @@ def build_report(root: str | Path) -> dict[str, Any]:
         "cached_tasks": run["cached_tasks"],
         "capacity_budget": capacity_budget(**budget),
         "stages": costs,
-        "external_service_reserved_gpu_hours": wall_hours * external_gpus,
-        "total_reserved_gpu_hours": sum(stage["reserved_gpu_hours"] for stage in costs.values())
-        + wall_hours * external_gpus,
+        "total_reserved_gpu_hours": sum(stage["reserved_gpu_hours"] for stage in costs.values()),
         "scale_grade_session_counts": dict(grades),
         "quality": quality,
         **({"source_status_counts": run["source_status_counts"],
@@ -120,7 +115,7 @@ def build_report(root: str | Path) -> dict[str, Any]:
             "video_hours_per_wall_hour": throughput,
             "projected_days_including_reserve": days,
             "meets_target": days <= budget["days"] if days else None,
-            "note": "按本次实际部署整体吞吐外推，不保证模型精度。external_gpu_count 按整次运行时长计外部服务保留卡时；服务首次安装、启动及任务外空闲时间需另记。",
+            "note": "按本次实际部署整体吞吐外推，不保证模型精度。",
         },
     }
 

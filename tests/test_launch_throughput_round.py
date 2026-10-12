@@ -15,19 +15,16 @@ def module():
     return mod
 
 
-@pytest.mark.parametrize("configured, expected", [(None, 480), ("1800", 1800), ("7200", 7200)])
-def test_launcher_forwards_and_records_caption_startup_timeout(tmp_path, monkeypatch, capsys,
-                                                             configured, expected):
+@pytest.mark.parametrize("seconds, drain", [("600", 1200), ("3600", 60)])
+def test_launcher_forwards_and_records_bounded_round(tmp_path, monkeypatch, capsys, seconds, drain):
     mod = module()
     root = tmp_path / "round"
     root.mkdir()
-    for name in ("command.json", "service-command.json", "pipeline-config.json", "manifest.jsonl"):
+    for name in ("command.json", "pipeline-config.json", "manifest.jsonl"):
         (root / name).write_text("{}")
-    argv = ["launch_throughput_round.py", "--project", str(tmp_path), "--run-root", str(root),
-            "--seconds", "600"]
-    if configured is not None:
-        argv += ["--caption-startup-timeout-s", configured]
-    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "argv", [
+        "launch_throughput_round.py", "--project", str(tmp_path), "--run-root", str(root),
+        "--seconds", seconds, "--drain-seconds", str(drain)])
     monkeypatch.setattr(mod.subprocess, "run", lambda *_, **__: SimpleNamespace(stdout=""))
     launches = []
 
@@ -47,23 +44,28 @@ def test_launcher_forwards_and_records_caption_startup_timeout(tmp_path, monkeyp
     mod.main()
     assert len(launches) == 1
     command = launches[0]
-    assert command[command.index("--caption-startup-timeout-s") + 1] == str(expected)
-    assert command[command.index("--seconds") + 1] == "600"
+    assert command[command.index("--seconds") + 1] == seconds
+    assert command[command.index("--drain-seconds") + 1] == str(drain)
     state = json.loads((root / "launch.json").read_text())
-    assert state == {"pid": 321, "start_ticks": 456, "seconds": 600,
-                     "caption_startup_timeout_s": expected, "drain_seconds": 1200}
+    assert state == {"pid": 321, "start_ticks": 456, "seconds": int(seconds),
+                     "drain_seconds": drain}
     assert json.loads(capsys.readouterr().out) == state
 
 
-@pytest.mark.parametrize("value, error", [("0", ValueError), ("-1", ValueError),
-                                         ("7201", ValueError), ("1.5", SystemExit),
-                                         ("inf", SystemExit)])
-def test_launcher_rejects_invalid_startup_timeout_before_launch(tmp_path, monkeypatch, value, error):
+def test_launcher_requires_prepared_files_and_refuses_gpu_busy(tmp_path, monkeypatch):
     mod = module()
+    root = tmp_path / "round"
+    root.mkdir()
+    (root / "command.json").write_text("{}")
     monkeypatch.setattr(sys, "argv", ["launch_throughput_round.py", "--project", str(tmp_path),
-                                     "--run-root", str(tmp_path / "unprepared"),
-                                     "--caption-startup-timeout-s", value])
-    monkeypatch.setattr(mod.subprocess, "Popen", lambda *_, **__: pytest.fail("不应启动子进程"))
-    with pytest.raises(error):
+                                     "--run-root", str(root), "--seconds", "600"])
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *_, **__: pytest.fail("未准备完整时不应启动"))
+    with pytest.raises(ValueError, match="未准备必要配置"):
         mod.main()
-    assert not (tmp_path / "unprepared").exists()
+    for name in ("pipeline-config.json", "manifest.jsonl"):
+        (root / name).write_text("{}")
+    monkeypatch.setattr(mod.subprocess, "run",
+                        lambda *_, **__: SimpleNamespace(stdout="1234\n"))
+    with pytest.raises(RuntimeError, match="GPU仍有计算进程"):
+        mod.main()
+    assert not (root / "launch.json").exists()

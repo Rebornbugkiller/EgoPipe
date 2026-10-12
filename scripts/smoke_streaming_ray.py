@@ -41,7 +41,7 @@ def _gate(path: Path, timeout_s: float) -> None:
 
 
 class ObservedRunner(OperatorRunner):
-    """只替换合成 caption 和人为等待；仍走真实算子、账本、时序与导出。"""
+    """只替换人为等待；仍走真实算子、账本、时序与导出。"""
 
     def _execute(self, task, output):
         options = self.config["resident_policy"]["smoke"]
@@ -59,35 +59,15 @@ class ObservedRunner(OperatorRunner):
                 _gate(gates / "fast-exported", options["gate_timeout_s"])
             if unordered and task.session_id == "fast" and task.stage == "hands" and start == 0:
                 _gate(gates / "fast-later-hand", options["gate_timeout_s"])
-            if unordered and task.session_id == "fast" and task.stage == "caption" and start == 0:
-                _gate(gates / "fast-later-caption", options["gate_timeout_s"])
-            if unordered and task.session_id == "fast" and task.stage == "caption" and start > 0:
-                _gate(gates / "slow-camera-started", options["gate_timeout_s"])
             if task.stage == "hand_temporal":
                 tracks = [load_hand_track(path) for path in task.inputs["hand_paths"]]
                 pts = np.concatenate([track.timestamps_s for track in tracks])
                 assert len(pts) == 60 and np.all(np.diff(pts) > 0), "去抖没有收到完整有序轨迹"
                 observed["temporal_input_frames"] = len(pts)
-            if task.stage == "caption":
-                window = task.inputs["window"]
-                path = output / "captions.json"
-                write_json(path, {"schema_version": "0.1.0", "time_reference": "source_pts_seconds",
-                    "window": window,
-                    "boundary_ambiguous": False, "segments": [{
-                        "start_s": window["start_s"], "end_s": window["end_s"], "hand": "both",
-                        "action": "synthetic", "object": "synthetic", "caption": "合成工程测试片段"}]})
-                result = {"captions": str(path)}, {"synthetic": True}
-            else:
-                result = super()._execute(task, output)
+            result = super()._execute(task, output)
             observed["finished_at"] = time.time()
-            if task.session_id == "fast":
-                marker = None
-                if task.stage == "hands" and start > 0:
-                    marker = "fast-later-hand"
-                elif task.stage == "caption" and start > 0:
-                    marker = "fast-later-caption"
-                if marker:
-                    (gates / marker).touch()
+            if task.session_id == "fast" and task.stage == "hands" and start > 0:
+                (gates / "fast-later-hand").touch()
             return result
         finally:
             observed.setdefault("finished_at", time.time())
@@ -104,10 +84,9 @@ def smoke_config(root: Path, *, real_ray: bool, unordered: bool) -> dict[str, An
     config = load_config()
     config.update(scheduler="streaming", executor="ray" if real_ray else "local", max_retries=0,
                   retry_backoff_s=0, hand_chunk_frames=10)
-    config["streaming"].update(active_sessions=2, in_flight=7, geometry_slots=1, caption_slots=2,
+    config["streaming"].update(active_sessions=2, in_flight=7, geometry_slots=1,
                                cpu_slots=4, fingerprint_slots=1, cpu_budget=7, deadline_after_s=90)
     config["stages"]["hand_temporal"]["enabled"] = True
-    config["stages"]["caption"].update(backend="smoke_synthetic", window_s=0.6, overlap_s=0.2)
     for stage in config["stages"].values():
         stage["resources"] = {"cpus": 1, "gpus": 0, "memory_gb": 0.1}
     config["resident_policy"]["smoke"] = {
@@ -126,10 +105,8 @@ def audit_order(events: list[dict[str, Any]]) -> dict[str, bool]:
         return [row for row in events if row["session"] == session and row["stage"] == stage]
 
     fast_export, slow_camera = find("fast", "export")[0], find("slow", "camera")[0]
-    checks = {"fast_export_before_slow_camera": fast_export["finished_at"] < slow_camera["finished_at"],
-              "caption_geometry_overlap": any(row["started_at"] < slow_camera["finished_at"]
-                  and row["finished_at"] > slow_camera["started_at"] for row in find("fast", "caption"))}
-    for stage in ("hands", "caption"):
+    checks = {"fast_export_before_slow_camera": fast_export["finished_at"] < slow_camera["finished_at"]}
+    for stage in ("hands",):
         rows = find("fast", stage)
         first = next(row for row in rows if row["frame_start"] == 0)
         checks[f"{stage}_out_of_order"] = any(row["frame_start"] > 0 and
@@ -141,7 +118,7 @@ def audit_order(events: list[dict[str, Any]]) -> dict[str, bool]:
 
 
 def audit_capacity(path: Path, config: dict[str, Any]) -> dict[str, Any]:
-    pending, peak, peak_by_kind = {}, 0, {"cpu": 0, "caption": 0, "geometry": 0}
+    pending, peak, peak_by_kind = {}, 0, {"cpu": 0, "geometry": 0}
     options = config["streaming"]
     for line in path.read_text().splitlines():
         row = json.loads(line)
@@ -179,9 +156,6 @@ def compare_outputs(left: dict[str, Any], right: dict[str, Any]) -> dict[str, bo
                 else:
                     assert np.array_equal(aa[key], bb[key]), (sid, key)
             assert aa["features_57d"].shape == (60, 57)
-        # 两个独立输出根的产物路径必然不同；保留窗口顺序和全部标注字段逐项比较。
-        assert without_output_paths(json.loads(Path(artifact(a, "captions")).read_text())) == without_output_paths(
-            json.loads(Path(artifact(b, "captions")).read_text()))
         comparisons[sid] = True
     return comparisons
 
@@ -242,7 +216,7 @@ def run_smoke(root: Path, *, real_ray: bool = True, ray_temp_root: Path | None =
         assert resumed["succeeded"] == 2 and resumed["cached_tasks"] == resumed["task_count"]
         assert _events(unordered_root) == observations, "缓存恢复仍然调用了算子"
         ordered_config = smoke_config(ordered_root, real_ray=real_ray, unordered=False)
-        ordered_config["streaming"].update(cpu_slots=1, caption_slots=1, in_flight=2)
+        ordered_config["streaming"].update(cpu_slots=1, in_flight=2)
         ordered = run_pipeline(sessions, ordered_config, ordered_root, lambda _: None)
         assert ordered["succeeded"] == 2
         comparisons = compare_outputs(first, ordered)
@@ -253,7 +227,7 @@ def run_smoke(root: Path, *, real_ray: bool = True, ray_temp_root: Path | None =
                   "all_successes_reused": True, "first_task_count": first["task_count"],
                   "ray_version": ray.__version__ if ray else None,
                   "limitations": ["不运行真实模型，不验证 CUDA/显存/模型常驻", "几何阶段用 CPU 槽，不覆盖七卡资源分配",
-                                  "数据和 caption 均为合成，不能计入性能或质量产出"]}
+                                  "数据为合成，不能计入性能或质量产出"]}
         write_json(root / "SMOKE-RESULT.json", result)
         return result
     except BaseException as exc:

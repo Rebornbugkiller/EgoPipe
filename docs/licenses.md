@@ -14,8 +14,6 @@
 | [MANO](https://mano.is.tue.mpg.de/license.html) | 独立 MANO 许可，官方要求注册后取得模型 | 当前取得模型时接受的许可文本、授权范围和资产版本；不会自动下载或接受条款 |
 | [Ultralytics](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) | 公开代码 AGPL-3.0；WiLoR 检测器依赖 | 实际代码／权重版本及是否另有许可，不把 WiLoR 权重许可替代它 |
 | [ORB-SLAM3](https://github.com/UZ-SLAMLab/ORB_SLAM3/blob/master/LICENSE) | 仓库代码 GPL-3.0 | 可执行文件、修改内容、词典和第三方依赖的来源及分发条件 |
-| [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | 官方模型卡 Apache-2.0 | 不可变模型 revision、具体权重文件和服务版本 |
-| [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) | 官方模型卡 Apache-2.0 | 与上行相同；它是对照模型，不是自动回退结果 |
 
 WiLoR／HaWoR 的 CC-BY-NC-ND-4.0 中，NC 是非商业，ND 是禁止分享演绎材料的限制。研究中能运行模型，并不等于可以随意再分发权重、改造后的模型或把所有输出用于商业训练；具体范围应按实际条款和使用方式核对。
 
@@ -23,6 +21,7 @@ WiLoR／HaWoR 的 CC-BY-NC-ND-4.0 中，NC 是非商业，ND 是禁止分享演�
 
 | 组件 | 官方公开信息 | 当前状态 |
 | --- | --- | --- |
+| [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) | 官方模型卡 Apache-2.0 | 原本用于动作标注，对应代码与配置已移除；重新接入前需登记不可变 revision |
 | [HaWoR](https://github.com/ThunderVVV/HaWoR/blob/main/license.txt) | 模型 CC-BY-NC-ND-4.0，另依赖 MANO | 待实测、待接入 |
 | [HaMeR](https://github.com/geopavlakos/hamer/blob/main/LICENSE.md) | 仓库代码 MIT；MANO 单独许可 | 权重适用范围需按获取版本核验 |
 | [DPVO／DPV-SLAM](https://github.com/princeton-vl/DPVO/blob/main/LICENSE) | 仓库代码 MIT | 权重与实际版本单独登记 |
@@ -33,6 +32,6 @@ WiLoR／HaWoR 的 CC-BY-NC-ND-4.0 中，NC 是非商业，ND 是禁止分享演�
 
 至少记录：名称、用途、官方来源 URL、源码 commit、权重 revision／SHA256、代码许可、权重许可、依赖资产许可、已获得的额外授权（如有）、Python/Torch/CUDA 和推理服务版本。
 
-本仓库会计算配置中本地权重、MANO 资产和上游源码的指纹，写进配置与产物追溯信息。`vllm` 与 `command` 还要求填写 `model_revision`。这些指纹用于复现和缓存失效，**不是自动许可检查或授权证明**。
+本仓库会计算配置中本地权重、MANO 资产和上游源码的指纹，写进配置与产物追溯信息。外部服务后端与 `command` 还要求填写 `model_revision`。这些指纹用于复现和缓存失效，**不是自动许可检查或授权证明**。
 
-Ray、vLLM、PyAV、FFmpeg、NumPy、PyArrow 等运行依赖也要按实际安装版本进入软件清单。尤其 FFmpeg 的许可取决于编译选项和链接库，不能只凭“用了 PyAV”判断整套二进制的许可。
+Ray、PyAV、FFmpeg、NumPy、PyArrow 等运行依赖也要按实际安装版本进入软件清单。尤其 FFmpeg 的许可取决于编译选项和链接库，不能只凭“用了 PyAV”判断整套二进制的许可。

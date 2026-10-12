@@ -13,8 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -85,7 +83,7 @@ def configure_thp(disable=False, *, control=None, status_reader=None):
 
 
 class RoundProcessTree(ProcessTree):
-    """每个组件独立归属；caption 恢复不能把同轮 driver 当成自己的子树。"""
+    """每个组件独立归属；同轮 driver 与索引进程不能互相认领。"""
 
     def __init__(self, root, roots, *, ownership_token=None, token_reader=None, **kwargs):
         super().__init__(root, **kwargs)
@@ -135,210 +133,6 @@ class RoundProcessTree(ProcessTree):
                     os.waitpid(pid, os.WNOHANG)
                 except (ChildProcessError, ProcessLookupError):
                     pass
-
-
-class CaptionFatalLogMonitor:
-    """逐代读取服务日志；只认未捕获的关键线程异常，每次最多读 64 KiB。"""
-
-    read_limit = 64 * 1024
-    line_limit = 8192
-    traceback_limit = 64 * 1024
-    _ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-    _process_prefix = re.compile(r"^\([^\n)]*\bpid=\d+[^\n)]*\)\s*")
-    _thread = re.compile(r"^Exception in thread (.+):$")
-    _exception = re.compile(r"^(?:[\w.]+(?:Error|Exception)|SystemExit|KeyboardInterrupt)(?::|$)")
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.offset = 0
-        self.identity = None
-        self.partial = b""
-        self.thread = None
-        self.traceback = False
-        self.traceback_bytes = 0
-        self.last_read_bytes = 0
-
-    def _reset_traceback(self):
-        self.thread, self.traceback, self.traceback_bytes = None, False, 0
-
-    def _line(self, raw):
-        line = self._process_prefix.sub("", self._ansi.sub("", raw.decode("utf-8", errors="replace"))).strip()
-        match = self._thread.match(line)
-        if match:
-            self._reset_traceback()
-            self.thread = match.group(1)
-        elif self.thread is not None:
-            self.traceback_bytes += len(raw)
-            if self.traceback_bytes > self.traceback_limit:
-                self._reset_traceback()
-            elif line == "Traceback (most recent call last):":
-                self.traceback = True
-            elif self.traceback and self._exception.match(line):
-                # 普通请求也可能记录同一 AssertionError；必须有本代未捕获线程栈。
-                cache_failure = line.startswith("AssertionError: Expected a cached item for mm_hash=")
-                input_thread = re.search(r"\(process_input_sockets?\)$", self.thread) is not None
-                evidence = ({"kind": "multimodal_cache_thread_failure" if cache_failure else "uncaught_input_thread",
-                             "thread": self.thread[:256], "exception": line[:512],
-                             "log_path": str(self.path), "scanned_to_offset": self.offset}
-                            if cache_failure or input_thread else None)
-                self._reset_traceback()
-                return evidence
-        return None
-
-    def poll(self):
-        self.last_read_bytes = 0
-        try:
-            with self.path.open("rb") as stream:
-                stat = os.fstat(stream.fileno())
-                identity = (stat.st_dev, stat.st_ino)
-                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
-                    # 每代使用独立文件；截断/轮转时旧的半截栈不能串进新内容。
-                    self.offset, self.partial = 0, b""
-                    self._reset_traceback()
-                self.identity = identity
-                stream.seek(self.offset)
-                chunk = stream.read(self.read_limit)
-        except OSError:
-            return None
-        self.offset += len(chunk)
-        self.last_read_bytes = len(chunk)
-        lines = (self.partial + chunk).split(b"\n")
-        self.partial = lines.pop()[-self.line_limit:]
-        for raw in lines:
-            evidence = self._line(raw[-self.line_limit:])
-            if evidence is not None:
-                return evidence
-        return None
-
-
-class CaptionRecovery:
-    """单独恢复 caption 服务，健康检查不阻塞 driver；额外启动最多两次。"""
-
-    def __init__(self, state, launch, cleanup, health, deadline, *, clock=None,
-                 startup_timeout_s=480, max_restarts=2, publish=None, log_path=None):
-        if (not 0 <= max_restarts <= 2 or type(startup_timeout_s) is not int
-                or not 1 <= startup_timeout_s <= 7200):
-            raise ValueError("caption 恢复最多重启两次，启动等待必须为 1–7200 秒的整数")
-        self.state, self.launch, self.cleanup, self.health = state, launch, cleanup, health
-        self.deadline, self.clock = deadline, clock or time.time
-        self.startup_timeout_s, self.max_restarts = startup_timeout_s, max_restarts
-        self.publish = publish or (lambda: None)
-        self.log_path = log_path
-        self.log_monitor = None
-        self.health_interval_s = 5
-        self.unhealthy_timeout_s = 30
-        self.unhealthy_checks = 3
-        self.current = None
-        self.row = None
-        self.state.update(caption_generations=[], caption_restarts=0, caption_recovery_status="not_started",
-                          caption_restart_limit=max_restarts, caption_startup_timeout_s=startup_timeout_s,
-                          caption_health_interval_s=self.health_interval_s,
-                          caption_unhealthy_timeout_s=self.unhealthy_timeout_s,
-                          caption_unhealthy_checks=self.unhealthy_checks)
-
-    @property
-    def ready(self):
-        return self.state["caption_recovery_status"] == "ready"
-
-    @property
-    def terminal(self):
-        return self.state["caption_recovery_status"] in {"exhausted", "cleanup_blocked", "deadline"}
-
-    def start(self):
-        if self.current is not None or self.terminal:
-            raise RuntimeError("caption 服务已经启动或恢复已结束")
-        return self._launch_generation()
-
-    def _launch_generation(self):
-        if self.clock() >= self.deadline:
-            self.state["caption_recovery_status"] = "deadline"
-            self.publish()
-            return
-        self.state["caption_recovery_status"] = "starting"
-        self.publish()
-        generation = len(self.state["caption_generations"])
-        name = "caption" if generation == 0 else f"caption-restart-{generation}"
-        self.current = self.launch(name)
-        self.log_monitor = CaptionFatalLogMonitor(self.log_path(name)) if self.log_path is not None else None
-        self.row = {"generation": generation, "name": name, "started_at": self.clock(),
-                    "status": "starting", "health_checks": 0, "consecutive_health_failures": 0}
-        process, tree = self.current
-        self.row["identity"] = asdict(tree.root) if tree is not None else None
-        self.row["pid"] = process.pid
-        self.state["caption_generations"].append(self.row)
-        self.state.update(caption_restarts=generation, caption_recovery_status="starting")
-        self.publish()
-
-    def _failed(self, reason):
-        self.row.update(status="failed", failure_reason=reason, failed_at=self.clock(),
-                        returncode=self.current[0].poll())
-        # 先关请求入口，再清理旧代；不能让客户端在数秒清理期间误读上一代 ready。
-        self.state["caption_recovery_status"] = "starting"
-        self.publish()
-        # 只有旧代确实退出，才允许新服务绑定端口或使用 GPU7。
-        stopped = self.cleanup(self.row["name"], *self.current)
-        self.row["cleanup"] = stopped
-        self.current = None
-        if not stopped["verified_stopped"]:
-            self.state["caption_recovery_status"] = "cleanup_blocked"
-            self.publish()
-            return
-        if self.clock() >= self.deadline:
-            self.state["caption_recovery_status"] = "deadline"
-        elif self.state["caption_restarts"] >= self.max_restarts:
-            self.state["caption_recovery_status"] = "exhausted"
-        else:
-            self._launch_generation()
-        self.publish()
-
-    def tick(self):
-        """就绪后仍巡检；暂时繁忙留足宽限，确认失败才使用原有重启预算。"""
-        if self.terminal or self.current is None:
-            return False
-        if self.clock() >= self.deadline:
-            self.state["caption_recovery_status"] = "deadline"
-            self.publish()
-            return True
-        if self.current[0].poll() is not None:
-            self._failed("process_exited")
-            return True
-        log_changed = False
-        if self.log_monitor is not None:
-            fatal = self.log_monitor.poll()
-            log_changed = bool(self.log_monitor.last_read_bytes)
-            self.row["log_scanned_bytes"] = self.log_monitor.offset
-            if fatal is not None:
-                self.row["fatal_log_evidence"] = fatal
-                self._failed("fatal_service_thread")
-                return True
-        if self.ready and self.clock() - self.row["last_health_at"] < self.health_interval_s:
-            return log_changed
-        self.row["health_checks"] += 1
-        self.row["last_health_at"] = self.clock()
-        try:
-            ready = self.health()
-            self.row["last_health_status"] = "healthy" if ready else "not_ready"
-        except (OSError, urllib.error.URLError) as exc:
-            ready = False
-            self.row["last_health_status"] = "not_ready"
-            self.row["last_health_error_type"] = type(exc).__name__
-        if ready:
-            self.row.update(status="ready", consecutive_health_failures=0)
-            self.row.pop("unhealthy_since", None)
-            self.row.pop("last_health_error_type", None)
-            self.row.setdefault("ready_at", self.clock())
-            self.state["caption_recovery_status"] = "ready"
-            self.state.setdefault("service_ready_at", self.clock())
-        elif "ready_at" in self.row:
-            self.row["consecutive_health_failures"] += 1
-            self.row.setdefault("unhealthy_since", self.clock())
-            if (self.row["consecutive_health_failures"] >= self.unhealthy_checks
-                    and self.clock() - self.row["unhealthy_since"] >= self.unhealthy_timeout_s):
-                self._failed("continuous_health_failure")
-        elif self.clock() - self.row["started_at"] >= self.startup_timeout_s:
-            self._failed("startup_health_timeout")
-        self.publish()
-        return True
 
 
 class ResourceSampler:
@@ -467,7 +261,7 @@ def balanced_cpu_selection(available, budget, sysfs_root):
 
 def check_command_cpu_budget(args, budget):
     """准备器预算与监督器必须一致；兼容没有预算元数据的旧命令文件。"""
-    for name in ('command_json', 'service_command_json'):
+    for name in ('command_json',):
         path = getattr(args, name, None)
         if path is None:
             continue
@@ -512,9 +306,6 @@ def configure_cpu_affinity(budget, placement='first', *, sysfs_root='/sys/device
 
 
 def supervise(args):
-    startup_timeout_s = getattr(args, "caption_startup_timeout_s", 480)
-    if type(startup_timeout_s) is not int or not 1 <= startup_timeout_s <= 7200:
-        raise ValueError("caption 启动等待必须为 1–7200 秒的整数")
     drain_seconds = getattr(args, "drain_seconds", 1200)
     if type(drain_seconds) is not int or not 0 <= drain_seconds <= 7200:
         raise ValueError("drain-seconds 必须为 0–7200 秒的整数")
@@ -548,8 +339,7 @@ def supervise(args):
              "cpu_placement": cpu_placement, "cpu_numa_core_counts": cpu_evidence['numa_core_counts'],
              "thp_policy": thp['policy'], "thp_before": thp['before'], "thp_after": thp['after'],
              "thp_set_called": thp['set_called'],
-             "caption_startup_timeout_s": startup_timeout_s, "drain_seconds": drain_seconds,
-             "caption_gate_deadline": max(started, deadline - 30),
+             "drain_seconds": drain_seconds,
              "admission_deadline": max(started, deadline - drain_seconds),
              "status": "starting", "boot_id": boot_id(), "owner": asdict(process_identity(os.getpid())),
              "processes": [], "cleanup": [], "command_file": args.command_json}
@@ -570,10 +360,6 @@ def supervise(args):
         environment = {**os.environ, **spec.get("env", {}), "EGO_RUN_DEADLINE": str(deadline),
                        "EGO_ADMISSION_DEADLINE": str(max(started, deadline - drain_seconds)),
                        "EGO_ROUND_COMPONENT_ID": ownership_token}
-        if name == "driver" and args.service_command_json:
-            environment.update(EGO_CAPTION_GATE_STATE=str(root / "state.json"),
-                               EGO_CAPTION_GATE_ROUND_ID=state["round_id"],
-                               EGO_CAPTION_GATE_DEADLINE=str(state["caption_gate_deadline"]))
         log = (root / f"{name}.log").open("wb")
         logs.append(log)
         process = subprocess.Popen(argv, cwd=spec.get("cwd"), env=environment, stdin=subprocess.DEVNULL,
@@ -589,16 +375,12 @@ def supervise(args):
 
     def clean_component(name, process, tree):
         if tree is None:
-            # 不能退回按监督器所有子进程扩展归属的通用树，否则恢复 caption 会碰到 driver。
+            # 不能退回按监督器所有子进程扩展归属的通用树，否则组件清理会碰到 driver。
             return {"verified_stopped": False, "actions": [], "remaining": [
                 {"pid": process.pid, "reason": "cannot_verify_component_identity"}]}
         result = cleanup_wave(process, tree, interrupt=process.poll() is None, grace_s=2, term_grace_s=1)
         atomic_json(root / f"{name}-owned-processes.json", [asdict(x) for x in tree.known.values()])
         return result
-
-    def caption_health():
-        with urllib.request.urlopen(args.health_url, timeout=0.5) as response:
-            return response.status == 200
 
     def refresh_processes():
         for _, _, tree in list(processes):
@@ -612,18 +394,7 @@ def supervise(args):
     try:
         atomic_json(root / "state.json", state)
         sampler.start()
-        caption = None
-        if args.service_command_json:
-            caption = CaptionRecovery(
-                state, lambda name: launch(name, args.service_command_json),
-                clean_component, caption_health, cleanup_at,
-                startup_timeout_s=startup_timeout_s,
-                publish=lambda: atomic_json(root / "state.json", state),
-                log_path=lambda name: root / f"{name}.log",
-            )
-            caption.start()
         if not stopping and time.time() < cleanup_at:
-            # 几何和索引立即启动；caption 就绪门由调度器控制，不在此串行等健康检查。
             driver, _ = launch("driver", args.command_json)
             state.update(status="running", driver_started_at=time.time())
             atomic_json(root / "state.json", state)
@@ -633,21 +404,6 @@ def supervise(args):
                 if driver.poll() is not None:
                     state.update(status="finished", returncode=driver.returncode, driver_finished_at=time.time())
                     break
-                if caption is not None:
-                    if not caption.terminal and caption.tick():
-                        atomic_json(root / "state.json", state)
-                    if caption.terminal:
-                        if "caption_unavailable_at" not in state:
-                            state.update(caption_unavailable_at=time.time(),
-                                         caption_was_ready=any("ready_at" in row for row in state["caption_generations"]),
-                                         caption_terminal_status=state["caption_recovery_status"])
-                            atomic_json(root / "state.json", state)
-                        # 恢复耗尽只关闭字幕门；driver 传播分支失败，几何继续到完成或原截止。
-                        # 无法核实旧服务清理则仍停止整轮，不能忽略身份验证失败继续运行。
-                        if state["caption_recovery_status"] != "exhausted":
-                            state.update(status="caption_unavailable", stop_reason="caption_unavailable")
-                            atomic_json(root / "state.json", state)
-                            break
                 time.sleep(max(0, 1 - (time.monotonic() - before)))
             else:
                 state["status"] = "interrupted" if stopping else "deadline"
@@ -657,17 +413,11 @@ def supervise(args):
         state.update(status="error", error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
-        # 无论 caption 重启几代，先结束 driver；每代只清理自己核实过的进程身份。
+        # 先结束 driver，再清理其余组件；每个组件只清理自己核实过的进程身份。
         ordered = sorted(reversed(processes), key=lambda item: item[0] != "driver")
         for name, process, tree in ordered:
             cleaned = clean_component(name, process, tree)
             state["cleanup"].append({"name": name, **cleaned})
-            for generation in state.get("caption_generations", []):
-                if generation["name"] == name:
-                    generation.update(final_cleanup=cleaned, finished_at=time.time(),
-                                      final_returncode=process.poll())
-                    if generation["status"] != "failed":
-                        generation.update(status="stopped", stop_reason="round_cleanup")
         state.update(finished_at=time.time(), wall_seconds=time.time() - started,
                      owned_processes_stopped=all(x["verified_stopped"] for x in state["cleanup"]))
         state["sampler_stopped"] = sampler.close()
@@ -683,8 +433,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-root", required=True)
     parser.add_argument("--command-json", required=True)
-    parser.add_argument("--service-command-json")
-    parser.add_argument("--health-url", default="http://127.0.0.1:8000/health")
     parser.add_argument("--seconds", type=int, default=7200)
     parser.add_argument("--cpu-budget", type=int, choices=(64, 128), default=64,
                         help="本轮自有进程树的逻辑CPU亲和上限；启动前核验实际可用核")
@@ -695,8 +443,6 @@ def main():
     parser.add_argument("--drain-seconds", type=int, default=1200,
                         help="硬截止前停止接收新会话的秒数；短测使用 60")
     parser.add_argument("--resource-log", help="节点本地 GPU 采样 append 文件路径")
-    parser.add_argument("--caption-startup-timeout-s", type=int, default=480,
-                        help="每代 caption 健康就绪等待秒数（1–7200），仍受整轮硬截止限制")
     raise SystemExit(supervise(parser.parse_args()))
 
 

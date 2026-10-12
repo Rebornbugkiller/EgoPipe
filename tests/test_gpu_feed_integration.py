@@ -82,18 +82,3 @@ def test_dynamic_source_drives_real_export_and_shared_success_recovery(tmp_path)
     finally:
         controller.close()
 
-
-def test_caption_unready_does_not_consume_attempt_or_slot(tmp_path, monkeypatch):
-    item = read_sessions(generate_demo(tmp_path / "demo", seconds=1))[0]
-    state = tmp_path / "gate.json"
-    deadline = time.time() + 30
-    state.write_text(json.dumps({"round_id": "r", "caption_gate_deadline": deadline,
-                                "caption_recovery_status": "starting", "status": "running"}))
-    monkeypatch.setenv("EGO_CAPTION_GATE_STATE", str(state))
-    monkeypatch.setenv("EGO_CAPTION_GATE_ROUND_ID", "r")
-    monkeypatch.setenv("EGO_CAPTION_GATE_DEADLINE", str(deadline))
-    cfg = config()
-    cfg["streaming"]["deadline_after_s"] = .2
-    result = run_streaming([item], cfg, tmp_path / "out", lambda _: None)
-    assert result["incomplete"] == 1 and result["failed"] == 0
-    assert not list((tmp_path / "out" / "tasks" / "caption").glob("*"))

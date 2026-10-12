@@ -1,6 +1,6 @@
 # 本地标注回放
 
-回放页用来对照源视频检查手部投影、标注状态和动作 caption。视频直接通过符号链接读取；页面只携带抽样坐标，不会把视频帧转成图片塞进 HTML。
+回放页用来对照源视频检查手部投影和标注状态。视频直接通过符号链接读取；页面只携带抽样坐标，不会把视频帧转成图片塞进 HTML。
 
 ```python
 from ego_pipeline.review import create_review
@@ -10,7 +10,6 @@ html_path = create_review(
     camera_path="/efs/results/camera.npz",
     hands_path="/efs/results/hands.npz",
     calibration_path="/efs/results/calibration.json",
-    captions_path="/efs/results/captions.json",
     output_dir="/efs/review/session",
     synthetic=False,
 )
@@ -37,7 +36,6 @@ python -m http.server 8000 --bind 127.0.0.1 --directory /efs/review/session
 - 补全结果用虚线；无效手、相机后方的点不画。
 - 展示源 PTS、原始帧号、相机和左右手有效性、轨迹段号。
 - 展示相机与手的尺度来源、共同尺度标识、是否允许世界系融合。
-- 按动作起止时间显示 caption，重叠动作分别显示。
 
 抽样只影响回放。NPZ、Parquet 的原始完整时间轴不变。页面显示最近的抽样帧及其时间偏差；没有 0.11 秒内的邻近标注时隐藏叠加。
 
@@ -45,7 +43,7 @@ python -m http.server 8000 --bind 127.0.0.1 --directory /efs/review/session
 
 ## 对齐限制
 
-相机和手的时间轴必须精确一致，而且首帧 PTS 必须和源视频匹配。caption 必须声明 `time_reference=source_pts_seconds`。不会静默接受窗口相对时间。
+相机和手的时间轴必须精确一致，而且首帧 PTS 必须和源视频匹配。不接受窗口相对时间。
 
 默认把浏览器播放的 0 秒映射到源首帧 PTS。个别浏览器对带起始偏移或编辑列表的 MP4 处理不同，可以用“显示同步微调”调整预览。它只改显示，不改原始数据。
 
@@ -56,16 +54,16 @@ python -m http.server 8000 --bind 127.0.0.1 --directory /efs/review/session
 - 视频带旋转显示元数据。
 - 没有提供内参。
 
-要恢复叠加，请使用显式校正后的视频及对应针孔内参。`calibration_path`、`captions_path` 可以为 `None`，分别表示暂不投影、暂不显示 caption。
+要恢复叠加，请使用显式校正后的视频及对应针孔内参。`calibration_path` 可以为 `None`，表示暂不投影。
 
-字幕只保存在外部 JSON 中，并通过 DOM 的 `textContent` 展示。即使来源文本包含 HTML 标签，也会原样显示为文字，不会执行脚本。JSON 不写入 NaN 或 Infinity；无效点使用 `null`。
+JSON 不写入 NaN 或 Infinity；无效点使用 `null`。
 
 该页检查投影和时序，不等于已经验证 3D 精度或米制尺度。浏览器能否播放视频还取决于编码支持；H.264 MP4 通常兼容性较好。
 
 ## 可直接播放的标注视频
 
 安装可选依赖 `pip install -e '.[review]'`，在 `ego-pipeline review` 命令后加 `--overlay`。
-回放目录会另存 `overlay.mp4`：逐帧叠加左右手 21 点、骨架、有效标记和当前动作字幕。
+回放目录会另存 `overlay.mp4`：逐帧叠加左右手 21 点、骨架和有效标记。
 它使用完整标注帧率，保留原始帧间隔，播放时间从零开始；预览视频不带音轨。
 中文字体可通过 `--font /absolute/path/to/font.ttc` 指定。
 

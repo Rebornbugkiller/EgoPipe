@@ -153,7 +153,7 @@ def test_summary_counts_completed_exports_and_missing_sessions(tmp_path):
 
 
 def test_cost_estimate_includes_failure_wall_time_and_rejects_cache():
-    config = {"stages": {key: {"backend": "real"} for key in ["calibration", "camera", "hands", "caption"]}}
+    config = {"stages": {key: {"backend": "real"} for key in ["calibration", "camera", "hands"]}}
     state = {"wall_seconds": 7200, "totals": {"completed_video_hours": 10, "cached_tasks": 0, "synthetic": False}}
     assert bm.estimate(state, config)["rough_hours_for_100_video_hours"] == 20
     state["totals"]["cached_tasks"] = 1

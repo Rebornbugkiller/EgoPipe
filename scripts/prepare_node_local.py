@@ -53,7 +53,7 @@ def cpu_environment(assets, runtime, code=None):
     values = {'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'CUDA_VISIBLE_DEVICES': '-1',
               'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
               'NUMEXPR_NUM_THREADS': '1', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
-              'YOLO_AUTOINSTALL': 'False', 'VLLM_NO_USAGE_STATS': '1', 'DO_NOT_TRACK': '1', 'TMPDIR': str(runtime / 'tmp'),
+              'YOLO_AUTOINSTALL': 'False', 'DO_NOT_TRACK': '1', 'TMPDIR': str(runtime / 'tmp'),
               'YOLO_CONFIG_DIR': str(runtime / 'yolo'), 'MPLCONFIGDIR': str(runtime / 'mpl'),
               'TORCH_HOME': str(cache / 'torch'), 'TORCH_EXTENSIONS_DIR': str(cache / 'torch-extensions'),
               'TORCHINDUCTOR_CACHE_DIR': str(cache / 'torchinductor'), 'TRITON_CACHE_DIR': str(cache / 'triton'),
@@ -68,17 +68,10 @@ def cpu_environment(assets, runtime, code=None):
     return values
 
 
-APPEND_LOG_IDENTITIES = {
-    '786a49e32ce4c8f9eae53ebdd6c976dc58c6ec9348cef09fb2f5e0f506502cef':
-        'f85f631dc18d59e8a130a706bdba1a9cd39b9b2747baffa883ce78a269f9a3eb',
-}
-
-
 def verify_assets(assets):
     """清单只在服务器内读；调用方仅得到无源路径的聚合。"""
     manifest = json.loads((assets / 'source-manifest.json').read_text())
     count = size = 0
-    mutable_logs = []
     for spec in manifest['assets']:
         target = below(assets / spec['target'], assets)
         for item in spec['files']:
@@ -86,32 +79,13 @@ def verify_assets(assets):
             if path.is_symlink() or not path.is_file():
                 raise ValueError('本地资产类型不匹配')
             if path.stat().st_size != item['size_bytes']:
-                # 上次 vLLM 运行只会向其使用日志追加记录；不放宽权重/源码/二进制。
-                payload = path.read_bytes() if path.suffix == '.json' and path.stat().st_size < 1 << 20 else b''
-                original_prefix_matches = hashlib.sha256(payload[:item['size_bytes']]).hexdigest() == item['sha256']
-                try:
-                    rows = [json.loads(line) for line in payload[item['size_bytes']:].splitlines()]
-                except (ValueError, UnicodeError):
-                    rows = []
-                usage_log = bool(rows) and all(isinstance(row, dict) and
-                    {'vllm_version', 'log_time', 'context', 'model_architecture', 'gpu_count'} <= set(row) for row in rows)
-                record_id = hashlib.sha256((spec['target'] + item['path']).encode()).hexdigest()
-                if not (APPEND_LOG_IDENTITIES.get(record_id) == item['sha256']
-                        and spec.get('kind') == 'compiled-cache' and Path(spec['target']).parts[0] == 'cache'
-                        and original_prefix_matches and usage_log):
-                    raise ValueError('本地资产大小改变且不是审核过的追加运行日志')
-                mutable_logs.append({'kind': 'vllm_usage_json_lines', 'appended_record_count': len(rows),
-                    'frozen_bytes': item['size_bytes'], 'actual_bytes': len(payload),
-                    'frozen_prefix_sha256': item['sha256'], 'actual_sha256': hashlib.sha256(payload).hexdigest(),
-                    'original_prefix_matches': True, 'reused_in_new_runtime': False})
-                continue
+                raise ValueError('本地资产大小改变')
             if digest(path) != item['sha256']:
                 raise ValueError('本地资产 SHA256 不匹配')
             count += 1
             size += item['size_bytes']
     return manifest, {'asset_manifest_sha256': digest(assets / 'source-manifest.json'),
-                      'asset_files_verified': count, 'asset_bytes_verified': size,
-                      'mutable_runtime_logs': mutable_logs}
+                      'asset_files_verified': count, 'asset_bytes_verified': size}
 
 
 def verify_installed(assets, manifest):

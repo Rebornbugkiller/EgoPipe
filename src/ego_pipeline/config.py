@@ -21,7 +21,6 @@ DEFAULTS: dict[str, Any] = {
         "geometry_slots": 7,
         "geometry_stage_slots": {},
         "geometry_priority_stages": [],
-        "caption_slots": 2,
         "cpu_slots": 4,
         "fingerprint_slots": 2,
         "cpu_budget": 64,
@@ -55,7 +54,6 @@ DEFAULTS: dict[str, Any] = {
     "hand_chunk_frames": 900,
     "index_decoder_threads": 0,
     "session_batch_size": 16,
-    "external_gpu_count": 0,
     "forecast_min_video_hours": 100,
     "budget": {"gpu_count": 16, "target_video_hours": 10000, "days": 30, "reserve_fraction": 0.2},
     "stages": {
@@ -67,13 +65,6 @@ DEFAULTS: dict[str, Any] = {
             "backend": "temporal",
             "resources": {"cpus": 1, "gpus": 0},
             "parameters": {},
-        },
-        "caption": {
-            "backend": "imported",
-            "window_s": 20,
-            "overlap_s": 2,
-            "sample_fps": 2,
-            "resources": {"cpus": 1, "gpus": 0},
         },
     },
 }
@@ -114,7 +105,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     streaming = config["streaming"]
     if set(streaming) != set(DEFAULTS["streaming"]):
         raise ValueError("streaming 包含未知配置项")
-    for key in ("active_sessions", "in_flight", "geometry_slots", "caption_slots", "cpu_slots", "fingerprint_slots", "cpu_budget"):
+    for key in ("active_sessions", "in_flight", "geometry_slots", "cpu_slots", "fingerprint_slots", "cpu_budget"):
         if not isinstance(streaming[key], int) or streaming[key] < 1:
             raise ValueError(f"streaming.{key} 必须为正整数")
     limits = streaming["geometry_stage_slots"]
@@ -144,7 +135,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for key in ("ray_num_cpus", "ray_object_store_gb"):
         if config[key] is not None and (not math.isfinite(float(config[key])) or config[key] <= 0):
             raise ValueError(f"{key} 必须为正数或 null")
-    for key in ("external_gpu_count", "forecast_min_video_hours"):
+    for key in ("forecast_min_video_hours",):
         if not math.isfinite(float(config[key])) or config[key] < 0:
             raise ValueError(f"{key} 必须为非负有限数值")
     for key in ("max_in_flight", "hand_chunk_frames", "session_batch_size"):
@@ -155,7 +146,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     if config["retry_backoff_s"] < 0 or config["lock_timeout_s"] <= 0:
         raise ValueError("重试/锁等待时间无效")
     if set(config["stages"]) != set(DEFAULTS["stages"]):
-        raise ValueError("stages 只支持 calibration、camera、hands、hand_temporal、caption")
+        raise ValueError("stages 只支持 calibration、camera、hands、hand_temporal")
     for stage in config["stages"].values():
         Resources(**stage["resources"])
         if not isinstance(stage.get("backend"), str):
@@ -171,21 +162,6 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         from .hand_temporal import validate_temporal_config
 
         temporal["parameters"] = validate_temporal_config(temporal["parameters"])
-    caption = config["stages"]["caption"]
-    mode = caption.get("mode", "legacy")
-    if mode not in {"legacy", "embodied_v2"}:
-        raise ValueError("caption.mode 必须为 legacy 或 embodied_v2")
-    if mode == "embodied_v2":
-        if caption["backend"] != "vllm":
-            raise ValueError("embodied_v2 需要 caption.backend=vllm")
-        caption.setdefault("max_tokens", 4096)
-        caption.setdefault("max_images", 64)
-        if not isinstance(caption.get("model"), str) or not caption["model"].strip():
-            raise ValueError("embodied_v2 必须显式指定已部署的 model")
-        if not isinstance(caption.get("model_revision"), str) or not caption["model_revision"].strip():
-            raise ValueError("embodied_v2 必须显式指定不可变 model_revision")
-    if not 0 <= caption["overlap_s"] < caption["window_s"] or caption["sample_fps"] <= 0:
-        raise ValueError("caption 窗口和重叠配置无效")
     budget = config["budget"]
     if any(not math.isfinite(float(v)) for v in budget.values()):
         raise ValueError("算力预算必须为有限数值")

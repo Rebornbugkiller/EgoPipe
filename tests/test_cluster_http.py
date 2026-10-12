@@ -50,7 +50,7 @@ def test_authenticated_loopback_control_roundtrip(tmp_path):
             assert client.renew(lease).status == "running"
             with pytest.raises(FencedLease):
                 client.release(lease)
-            assert client.fail(lease, "caption format")["status"] == "failed"
+            assert client.fail(lease, "format")["status"] == "failed"
             assert client.status()["done"]
         finally:
             server.shutdown()

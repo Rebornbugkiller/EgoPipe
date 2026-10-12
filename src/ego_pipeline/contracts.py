@@ -36,7 +36,6 @@ class Session:
     imu_path: str | None = None
     imported_camera_path: str | None = None
     imported_hands_path: str | None = None
-    imported_captions_path: str | None = None
     tags: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:

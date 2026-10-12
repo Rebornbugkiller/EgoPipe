@@ -1,4 +1,4 @@
-"""回放页用真实小视频验证，坐标与 caption 是显式合成的工程测试数据。"""
+"""回放页用真实小视频验证，坐标是显式合成的工程测试数据。"""
 
 from __future__ import annotations
 
@@ -90,23 +90,11 @@ def inputs(tmp_path):
     }
     calibration_path = tmp_path / "calibration.json"
     calibration_path.write_text(json.dumps(calibration), encoding="utf-8")
-    captions_path = tmp_path / "captions.json"
-    caption = "</script><img src=x onerror=alert('bad')> 右手拿起杯子"
-    captions_path.write_text(
-        json.dumps(
-            {
-                "time_reference": "source_pts_seconds",
-                "segments": [{"start_s": 0, "end_s": 0.6, "caption": caption, "hand": "right"}],
-            }
-        ),
-        encoding="utf-8",
-    )
     return {
         "video_path": video,
         "camera_path": camera_path,
         "hands_path": hands_path,
         "calibration_path": calibration_path,
-        "captions_path": captions_path,
         "output_dir": tmp_path / "review",
         "synthetic": True,
     }
@@ -154,13 +142,10 @@ def test_review_projection_sampling_and_nulls(inputs):
     assert create_review(**inputs) == str(path)
 
 
-def test_review_untrusted_caption_is_data_not_executable_html(inputs):
-    path, data = read_review(inputs)
+def test_review_has_no_external_resources_and_labels_synthetic(inputs):
+    path, _ = read_review(inputs)
     html = path.read_text(encoding="utf-8")
-    assert "<img src=x" not in html
-    assert "<img src=x" in data["captions"][0]["caption"]
     assert "innerHTML" not in html
-    assert "$('caption').textContent" in html
     assert "合成工程样例" in html and "不是模型预测结果" in html
     assert not re.search(r"(?:src|href)=[\"']https?://", html)
 
@@ -184,29 +169,19 @@ def test_review_disables_inaccurate_projection(inputs, change, notice):
     assert data["frames"][0]["projected_joints"] == [[None] * 21] * 2
 
 
-def test_review_without_optional_calibration_or_caption(inputs):
-    inputs.update(calibration_path=None, captions_path=None)
+def test_review_without_optional_calibration(inputs):
+    inputs.update(calibration_path=None)
     _, data = read_review(inputs)
     assert not data["projection"]["enabled"]
-    assert data["captions"] == []
 
 
-def test_review_rejects_source_pts_and_caption_axis_mismatch(inputs):
+def test_review_rejects_source_pts_mismatch(inputs):
     from ego_pipeline.geometry import load_camera_track
 
     cam = load_camera_track(inputs["camera_path"])
     cam.timestamps_s += 1
     save_camera_track(inputs["camera_path"], cam)
     with pytest.raises(GeometryError, match="时间轴"):
-        create_review(**inputs)
-    cam.timestamps_s -= 1
-    # 精确恢复原始值，避免人为加减浮点造成尾数变化。
-    cam.timestamps_s = np.array(index_video(inputs["video_path"])["timestamps_s"])
-    save_camera_track(inputs["camera_path"], cam)
-    captions = json.loads(inputs["captions_path"].read_text())
-    captions["time_reference"] = "window_relative_seconds"
-    inputs["captions_path"].write_text(json.dumps(captions))
-    with pytest.raises(ValueError, match="source_pts_seconds"):
         create_review(**inputs)
 
 
@@ -256,19 +231,18 @@ def test_review_javascript_syntax_and_text_rendering(inputs, tmp_path):
     source = tmp_path / "review.js"
     source.write_text(script)
     subprocess.run(["node", "--check", str(source)], check=True, capture_output=True)
-    # 使用最小 DOM 执行页面脚本，检查 caption 只通过 textContent 显示。
+    # 使用最小 DOM 执行页面脚本，检查状态与合成标记按纯文本渲染。
     harness = r"""
 const fs=require('fs'),vm=require('vm');
 const elements = {};
 const context = {clearRect(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},stroke(){},arc(){},fill(){}};
-for(const id of ['video','overlay','offset','show','seek','time','status','caption','play','previous','next','name','synthetic','notice','sampling','scales']){
+for(const id of ['video','overlay','offset','show','seek','time','status','play','previous','next','name','synthetic','notice','sampling','scales']){
   elements[id]={currentTime:0,duration:1,paused:true,checked:true,value:'0',textContent:'',addEventListener(){},getContext(){return context;}};
 }
 const payload=JSON.parse(fs.readFileSync(process.argv[3]));
 const sandbox={document:{getElementById(id){return elements[id];}},requestAnimationFrame(){},fetch(){return Promise.resolve({ok:true,json(){return Promise.resolve(payload);}});}};
 vm.runInNewContext(fs.readFileSync(process.argv[2],'utf8'),sandbox);
 setImmediate(()=>{
-  if(!elements.caption.textContent.includes('<img src=x')) throw Error('caption 没有按纯文本保留');
   if(elements.synthetic.hidden!==false) throw Error('合成标记未显示');
   if(!elements.status.textContent.includes('相机：有效')) throw Error('状态未同步');
   if(!elements.sampling.textContent.includes('30')) throw Error('原始帧数未保留');

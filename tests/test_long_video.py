@@ -8,7 +8,6 @@ from ego_pipeline.backends.common import BackendError, SampleRejected, iter_vide
 from ego_pipeline.config import load_config
 from ego_pipeline.contracts import read_sessions
 from ego_pipeline.demo import generate_demo
-from ego_pipeline.long_video import project_captions
 from ego_pipeline.media import index_video, iter_frames
 from ego_pipeline.operators import OperatorRunner
 from ego_pipeline.pipeline import run_pipeline
@@ -39,7 +38,7 @@ def test_shared_source_preparation_virtual_clips_resume_and_provenance(tmp_path,
     config = settings()
     first = run_pipeline(sessions, config, tmp_path / "run", lambda _: None)
     assert first["succeeded"] == 4 and first["failed"] == first["failed_sources"] == 0
-    assert counts[("index", "pyav")] == counts[("calibration", "provided")] == counts[("caption", "imported")] == 1
+    assert counts[("index", "pyav")] == counts[("calibration", "provided")] == 1
     assert counts[("index", "virtual")] == 4
     assert first["peak_active_sessions"] <= 2
     rows = sorted(first["sessions"].values(), key=lambda r: r["clip"]["frame_start"])
@@ -53,10 +52,6 @@ def test_shared_source_preparation_virtual_clips_resume_and_provenance(tmp_path,
             assert labels["world_origin_frame_indices"][0] == 0
         provenance = json.loads(open(artifact(row, "provenance")).read())
         assert provenance["session"]["clip"] == row["clip"]
-        caption = json.loads(open(artifact(row, "captions")).read())
-        for segment in caption["segments"]:
-            assert row["clip"]["start_s"] <= segment["start_s"] < segment["end_s"] <= row["clip"]["end_s"]
-            assert segment["source_action_ids"]
     assert indices == list(range(120))
     assert np.array_equal(times, index_video(sessions[0].video_path)["timestamps_s"])
     assert first["sources"][sessions[0].session_id]["status"] == "succeeded"
@@ -72,7 +67,7 @@ def test_shared_source_preparation_virtual_clips_resume_and_provenance(tmp_path,
     assert second["cached_tasks"] == first["task_count"]
     row = rows[1]
     page = create_review(sessions[0].video_path, row["task"]["inputs"]["camera_path"],
-        artifact(row, "hands"), row["task"]["inputs"]["calibration_path"], artifact(row, "captions"),
+        artifact(row, "hands"), row["task"]["inputs"]["calibration_path"],
         tmp_path / "review", clip=row["clip"])
     from pathlib import Path
     review = json.loads((Path(page).parent / "review.json").read_text())
@@ -137,14 +132,6 @@ def test_virtual_decoding_uses_local_frames_and_original_pixels(tmp_path):
         np.testing.assert_array_equal(bgr, rgb[..., ::-1])
     with pytest.raises(BackendError, match="完整连续视频"):
         timeline({**request, "frame_start": 1, "frame_end": sliced["frame_count"] + 1}, full_sequence=True)
-
-
-def test_projection_keeps_same_action_identity_across_boundary():
-    value = {"segments": [{"start_s": 1., "end_s": 3., "hand": "right", "action": "hold", "object": "cup", "caption": "hold"}]}
-    left = project_captions(value, {"source_id": "s", "start_s": 0., "end_s": 2.})["segments"][0]
-    right = project_captions(value, {"source_id": "s", "start_s": 2., "end_s": 4.})["segments"][0]
-    assert left["source_action_ids"] == right["source_action_ids"]
-    assert left["clipped_by_clip"] and right["clipped_by_clip"]
 
 
 def test_no_admission_is_reported_without_false_success(tmp_path):

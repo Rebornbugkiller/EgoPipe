@@ -72,8 +72,7 @@ def _code_snapshot(code):
     if not paths:
         raise ValueError("code_root 缺少 ego_pipeline 源码")
     paths += [code / "scripts" / name for name in ("bounded_gpu_run.py", "overnight_benchmark.py",
-                                                   "run_throughput_pipeline.py", "start_caption_vllm.sh",
-                                                   "benchmark_long_video.py")]
+                                                   "run_throughput_pipeline.py", "benchmark_long_video.py")]
     return {str(path): file_digest(path) for path in sorted(paths)}
 
 
@@ -89,7 +88,7 @@ def _check_frozen(root, plan):
             raise ValueError("源文件大小或修改时间已变化，拒绝复用输入身份")
 
 
-def prepare(base, manifest, root, *, candidate=None, driver_template=None, service_template=None,
+def prepare(base, manifest, root, *, candidate=None, driver_template=None,
             code_root=None, python=None, cpu_budget=64, cpu_placement="balanced-numa", disable_thp=True,
             phase_manifests=None, dry_run=False):
     """冻结输入清单和独立配置；A/B 固定分段，长度扫描单独标为算法语义比较。"""
@@ -139,9 +138,6 @@ def prepare(base, manifest, root, *, candidate=None, driver_template=None, servi
     }
     if template.get("cpu_budget", cpu_budget) != cpu_budget:
         raise ValueError("driver template CPU 预算与实验不一致")
-    service = _read(service_template) if service_template else None
-    if service and service.get("cpu_budget", cpu_budget) != cpu_budget:
-        raise ValueError("service template CPU 预算与实验不一致")
     files, recipes = {}, {}
     definitions = [("baseline", "baseline", None, "A")]
     definitions += [(f"segment_{length}", "segment_sweep", length, "A") for length in (60, 120, 300)]
@@ -198,22 +194,6 @@ def prepare(base, manifest, root, *, candidate=None, driver_template=None, servi
         cfg["resident_policy"]["load_gate_dir"] = str(run_root / "load-gates")
         files[str(config_path.relative_to(root))] = cfg
         files[str((run_root / "command.json").relative_to(root))] = command
-        if service:
-            own_service = copy.deepcopy(service)
-            argv = own_service.get("argv", [])
-            entries = [i for i, value in enumerate(argv) if Path(value).name == "start_caption_vllm.sh"]
-            if len(entries) != 1:
-                raise ValueError("service template 必须调用一次 start_caption_vllm.sh")
-            argv[entries[0]] = str(code / "scripts/start_caption_vllm.sh")
-            own_service["cwd"] = str(code)
-            service_env = own_service.setdefault("env", {})
-            service_env["PYTHONPATH"] = str(code / "src")
-            for key, path in mutable_environment.items():
-                if key in service_env:
-                    service_env[key] = str(path)
-            temporary_root = service_env.get("CAPTION_LOCAL_ROOT", "/mnt/data") if service_env.get("CAPTION_LOCAL_ONLY") == "1" else "/tmp"
-            service_env["CAPTION_TMPDIR"] = str(Path(temporary_root) / ("elvc-" + _hash(str(run_root))[:12]))
-            files[str((run_root / "service-command.json").relative_to(root))] = own_service
         recipes[name] = {"stage": phase, "variant": variant, "target_s": length,
                          "max_run_s": STAGES[phase] // (3 if phase == "segment_sweep" else 4 if phase == "execution_abba" else 1),
                          "comparison": "fixed_partition_execution" if name in ABBA else "partition_semantics",
@@ -221,8 +201,7 @@ def prepare(base, manifest, root, *, candidate=None, driver_template=None, servi
                          "manifest": phase_manifest["path"],
                          "partition_id": _hash({"manifest": phase_manifest["input_manifest_id"], "target_s": length,
                                                 "max_s": 300, "max_split_depth": 2}),
-                         "run_root": str(run_root), "command_json": str(run_root / "command.json"),
-                         "service_command_json": str(run_root / "service-command.json") if service else None}
+                         "run_root": str(run_root), "command_json": str(run_root / "command.json")}
     source_files = {}
     for session in selected_sessions:
         for key, value in session.to_dict().items():
@@ -372,12 +351,10 @@ def run(root, recipe, *, clock=time.time, idle_check=gpu_is_idle, supervisor=Non
             if seconds < 1:
                 raise RuntimeError("实验剩余时间不足，拒绝启动")
             args = SimpleNamespace(run_root=str(Path(row["run_root"]) / "supervisor"),
-                                   command_json=row["command_json"], service_command_json=row["service_command_json"],
-                                   health_url="http://127.0.0.1:8000/health", seconds=min(seconds, 7200),
+                                   command_json=row["command_json"], seconds=min(seconds, 7200),
                                    cpu_budget=plan["cpu_budget"], cpu_placement=plan["cpu_placement"],
                                    disable_thp=plan["disable_thp"],
-                                   drain_seconds=min(60, seconds // 4), resource_log=None,
-                                   caption_startup_timeout_s=min(480, seconds))
+                                   drain_seconds=min(60, seconds // 4), resource_log=None)
             if supervisor is None:
                 from bounded_gpu_run import supervise
 
@@ -467,7 +444,7 @@ def main():
     prepare_parser = sub.add_parser("prepare")
     for name in ("base", "manifest", "root"):
         prepare_parser.add_argument("--" + name, required=True, type=Path)
-    for name in ("candidate", "driver-template", "service-template", "code-root", "phase-manifests"):
+    for name in ("candidate", "driver-template", "code-root", "phase-manifests"):
         prepare_parser.add_argument("--" + name, type=Path)
     prepare_parser.add_argument("--python")
     prepare_parser.add_argument("--cpu-budget", type=int, choices=(64,), default=64)

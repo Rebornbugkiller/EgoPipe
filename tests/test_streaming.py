@@ -84,7 +84,7 @@ def sessions(tmp_path):
     return [replace(source, session_id=name) for name in ("slow", "fast")]
 
 
-def test_fast_session_exports_before_slow_camera_and_caption_overlaps(tmp_path, monkeypatch):
+def test_fast_session_exports_before_slow_camera_finishes(tmp_path, monkeypatch):
     original = OperatorRunner._execute
     times, hand_order = {}, []
     mutex = threading.Lock()
@@ -114,7 +114,6 @@ def test_fast_session_exports_before_slow_camera_and_caption_overlaps(tmp_path, 
     result = run_pipeline(sessions(tmp_path), config, tmp_path / "out", lambda _: None)
     assert result["succeeded"] == 2 and result["failed"] == 0
     assert times[("fast", "export")]["end"] < times[("slow", "camera")]["end"]
-    assert times[("slow", "caption")]["start"] < times[("slow", "camera")]["end"]
     assert set(hand_order[:4]) == {"slow", "fast"}
     assert result["peak_in_flight"] <= config["streaming"]["in_flight"]
     for value in result["sessions"].values():
@@ -146,25 +145,28 @@ def test_barrier_and_streaming_preserve_task_keys(tmp_path):
     assert second["cached_tasks"] == first["task_count"] == second["task_count"]
 
 
-def test_caption_error_isolated_and_successful_geometry_reused(tmp_path, monkeypatch):
+def test_session_error_isolated_and_successful_geometry_reused(tmp_path, monkeypatch):
     source = sessions(tmp_path)
     original = OperatorRunner._execute
     executions = []
 
     def fail_one(self, task, output):
         executions.append((task.session_id, task.stage))
-        if task.stage == "caption" and task.session_id == "slow":
-            raise ValueError("模型响应截断")
+        if task.stage == "camera" and task.session_id == "slow":
+            raise ValueError("相机预测失败")
         return original(self, task, output)
 
     monkeypatch.setattr(OperatorRunner, "_execute", fail_one)
     root = tmp_path / "out"
     first = run_pipeline(source, settings(), root, lambda _: None)
     assert first["succeeded"] == 1 and first["failed"] == 1
-    assert ("slow", "camera") in executions and ("slow", "hands") in executions
+    assert ("slow", "camera") in executions
     executions.clear()
     second = run_pipeline(source, settings(), root, lambda _: None)
-    assert second["succeeded"] == 1 and executions == [("slow", "caption")]
+    # 坏会话继续重试；已成功会话的几何任务全部从账本复用，不再调用算子。
+    assert second["succeeded"] == 1
+    assert {sid for sid, _ in executions} == {"slow"}
+    assert second["cached_tasks"] == second["task_count"] - len(executions)
 
 
 def test_run_directory_exclusive_lock_and_release(tmp_path):
@@ -253,7 +255,7 @@ def test_geometry_stages_share_one_pool_and_cpu_budget(tmp_path, monkeypatch):
 
 def test_export_task_key_ignores_runtime_fields_and_completion_order():
     context = {"session": {"session_id": "one"}, "fingerprints": {}, "upstream": {"hands_0": "a"},
-               "hand_paths": ["first", "second"], "caption_paths": ["window"]}
+               "hand_paths": ["first", "second"]}
     first = make_task("one", "export", context, settings(), "test")
     context.update(pending={"key"}, finished_at=123, worker_pid=42, state="running")
     second = make_task("one", "export", context, settings(), "test")
@@ -374,8 +376,8 @@ def test_preparation_failure_with_budget_is_persisted_without_nested_lock(tmp_pa
     assert len(runner.store.records()) == 1
 
 
-def test_fast_caption_does_not_reset_geometry_stage_rotation(tmp_path, monkeypatch):
-    """GPU任务较慢时，多次CPU/caption完成不能把待处理的手任务挤回队尾。"""
+def test_fast_cpu_stage_does_not_reset_geometry_stage_rotation(tmp_path, monkeypatch):
+    """GPU任务较慢时，多次CPU阶段完成不能把待处理的手任务挤回队尾。"""
     import ego_pipeline.streaming as streaming
 
     geometry_submissions = []
@@ -391,7 +393,7 @@ def test_fast_caption_does_not_reset_geometry_stage_rotation(tmp_path, monkeypat
                 return 8 - len(self.pending)
             kind = StreamingExecutor.kind(task)
             count = sum(StreamingExecutor.kind(old) == kind for old, _ in self.pending)
-            return max(0, {"geometry": 1, "caption": 2, "cpu": 4}[kind] - count)
+            return max(0, {"geometry": 1, "cpu": 4}[kind] - count)
 
         def submit(self, task):
             if task.resources.gpus:
@@ -402,8 +404,8 @@ def test_fast_caption_does_not_reset_geometry_stage_rotation(tmp_path, monkeypat
         def wait_one(self, timeout_s=None):
             if not self.pending:
                 return None
-            # CPU索引和caption比GPU先返回，模拟两者持续插入完成事件。
-            order = {"index": 0, "caption": 1}
+            # CPU索引比GPU先返回，模拟它持续插入完成事件。
+            order = {"index": 0}
             chosen = min(range(len(self.pending)), key=lambda i: order.get(self.pending[i][0].stage, 2))
             return self.pending.pop(chosen)[1]
 

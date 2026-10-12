@@ -39,14 +39,8 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--output", required=True)
     review.add_argument("--serve", action="store_true")
     review.add_argument("--port", type=int, default=8765)
-    review.add_argument("--overlay", action="store_true", help="另存逐帧骨架和字幕 MP4，需要 review 依赖")
-    review.add_argument("--font", help="叠加字幕使用的中文字体路径")
-    caption_review = sub.add_parser("caption-review", help="只用源视频和 captions.json 生成双语字幕回放")
-    caption_review.add_argument("--video", required=True, help="与字幕源 PTS 对应的视频")
-    caption_review.add_argument("--captions", required=True, help="源 PTS 时间轴上的 captions.json")
-    caption_review.add_argument("--output", required=True, help="回放目录")
-    caption_review.add_argument("--serve", action="store_true", help="在本机启动 HTTP 回放服务")
-    caption_review.add_argument("--port", type=int, default=8765)
+    review.add_argument("--overlay", action="store_true", help="另存逐帧骨架 MP4，需要 review 依赖")
+    review.add_argument("--font", help="叠加图注使用的中文字体路径")
     evaluation = sub.add_parser("evaluate", help="对齐时间轴后，与外部参考标注比较绝对误差")
     evaluation.add_argument("--kind", choices=("camera", "hands"), required=True)
     evaluation.add_argument("--prediction", required=True)
@@ -151,12 +145,6 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
             print(Path(args.output).resolve())
-        elif args.command == "caption-review":
-            from .review import create_caption_review
-
-            print(create_caption_review(args.video, args.captions, args.output))
-            if args.serve:
-                _serve_review(args.output, args.port)
         elif args.command == "review":
             from .review import create_review
 
@@ -169,7 +157,6 @@ def main(argv: list[str] | None = None) -> int:
                 video_path=provenance["session"]["video_path"],
                 camera_path=result["task"]["inputs"]["camera_path"],
                 hands_path=artifact(result, "hands"),
-                captions_path=artifact(result, "captions"),
                 calibration_path=result["task"]["inputs"]["calibration_path"],
                 output_dir=args.output,
                 synthetic=result.get("synthetic", False),
@@ -185,7 +172,6 @@ def main(argv: list[str] | None = None) -> int:
                         camera_path=result["task"]["inputs"]["camera_path"],
                         hands_path=artifact(result, "hands"),
                         calibration_path=result["task"]["inputs"]["calibration_path"],
-                        captions_path=artifact(result, "captions"),
                         destination=Path(args.output) / "overlay.mp4",
                         font_path=args.font,
                         clip=provenance["session"].get("clip"),

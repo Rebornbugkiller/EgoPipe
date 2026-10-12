@@ -86,30 +86,26 @@ def test_source_failure_does_not_block_other_source(tmp_path, monkeypatch, stage
     assert result["succeeded"] == 4 and result["termination_reason"] == "completed"
 
 
-def test_caption_window_failure_only_blocks_intersecting_clip(tmp_path, monkeypatch):
+def test_clip_failure_is_isolated_and_source_reports_partial_success(tmp_path, monkeypatch):
+    """片段级失败只留在该片段，其他片段照常成功，源按 partial_success 收口。"""
     sessions = sources(tmp_path)[:1]
     config = settings()
-    config["stages"]["caption"].update(backend="vllm", window_s=1., overlap_s=0., model_revision="cpu-fixture-v1")
     original, attempted = OperatorRunner._execute, []
 
-    def window_result(self, task, output):
-        if task.stage != "caption":
+    def clip_result(self, task, output):
+        if task.stage != "camera":
             return original(self, task, output)
-        window = task.inputs["window"]
-        attempted.append(window["window_id"])
-        if window["window_id"] == "window_000001":
-            raise ValueError("caption window failed")
-        path = output / "captions.json"
-        write_json(path, {"schema_version": "0.1.0", "time_reference": "source_pts_seconds",
-                          "window": window, "segments": []})
-        return {"captions": str(path)}, {}
+        attempted.append(task.session_id)
+        if len(attempted) == 2:
+            raise ValueError("clip camera failed")
+        return original(self, task, output)
 
-    monkeypatch.setattr(OperatorRunner, "_execute", window_result)
+    monkeypatch.setattr(OperatorRunner, "_execute", clip_result)
     result = run_pipeline(sessions, config, tmp_path / "run", lambda _: None)
-    assert result["succeeded"] == 3 and result["failed"] == 1
-    assert set(attempted) == {f"window_{n:06d}" for n in range(4)}
-    failed = next(r for r in result["sessions"].values() if r["status"] == "failed")
-    assert failed["clip"]["start_s"] == 1 and failed["clip"]["end_s"] == 2
+    assert result["failed"] == 1 and result["succeeded"] == 3
+    assert len(attempted) == 4
+    failed = [sid for sid, row in result["sessions"].items() if row["status"] == "failed"]
+    assert failed == [attempted[1]]
     assert result["sources"]["source-a"]["status"] == "partial_success"
 
 

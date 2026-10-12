@@ -98,7 +98,6 @@ class StreamingExecutor:
             _Slot(f"{kind}-{i}", kind)
             for kind, count in (
                 ("geometry", self.options["geometry_slots"]),
-                ("caption", self.options["caption_slots"]),
                 ("cpu", self.options["cpu_slots"]),
             )
             for i in range(count)
@@ -139,10 +138,6 @@ class StreamingExecutor:
 
     @staticmethod
     def kind(task: Task) -> str:
-        if task.stage in {"caption_plan", "caption", "caption_export"}:
-            if task.resources.gpus:
-                raise ValueError("流式 caption 客户端不能预留 GPU；GPU7 由独立服务持有")
-            return "caption"
         return "geometry" if task.resources.gpus else "cpu"
 
     @property

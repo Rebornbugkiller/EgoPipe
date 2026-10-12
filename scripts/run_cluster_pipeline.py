@@ -21,8 +21,6 @@ def main():
     config = load_config(args.config)
     if config["scheduler"] != "streaming" or config["task_key_version"] != 2:
         raise ValueError("动态多机必须使用streaming及v2任务身份")
-    if config["stages"]["caption"].get("mode") == "embodied_v2":
-        raise ValueError("embodied_v2 暂不支持跨机租约来源，请使用本机 local/Ray 会话清单")
     config["cluster"]["node_id"] = args.node_id
     for env, key in [("EGO_ADMISSION_DEADLINE", "admission_deadline_epoch"), ("EGO_RUN_DEADLINE", "deadline_epoch")]:
         if os.environ.get(env):

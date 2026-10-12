@@ -10,7 +10,7 @@ import av
 import numpy as np
 
 from .geometry import GeometryError, load_camera_track, load_hand_track
-from .review import _captions, _json, _probe_video, _project_joints, _projection
+from .review import _json, _probe_video, _project_joints, _projection
 
 EDGES = [(0, start) for start in (1, 5, 9, 13, 17)] + [
     (start + offset, start + offset + 1) for start in (1, 5, 9, 13, 17) for offset in range(3)
@@ -57,7 +57,6 @@ def render_overlay(
     camera_path: str | Path,
     hands_path: str | Path,
     calibration_path: str | Path,
-    captions_path: str | Path | None,
     destination: str | Path,
     font_path: str | Path | None = None,
     synthetic: bool = False,
@@ -80,7 +79,6 @@ def render_overlay(
     projection = _projection(_json(calibration_path), _probe_video(source))
     if not projection["enabled"]:
         raise GeometryError(projection["notice"])
-    captions = _captions(captions_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name("." + target.stem + ".tmp.mp4")
     count = 0
@@ -96,21 +94,6 @@ def render_overlay(
             font_size = max(14, round(stream.width / 58))
             font = _font(font_path, font_size)
             measure = ImageDraw.Draw(Image.new("RGB", (stream.width, 1)))
-            caption_lines = [
-                (segment, _lines(measure, segment["caption"], font, stream.width - 24))
-                for segment in captions
-            ]
-            maximum_caption_lines = max(
-                (
-                    sum(
-                        len(lines)
-                        for segment, lines in caption_lines
-                        if segment["start_s"] <= start < segment["end_s"]
-                    )
-                    for start in [segment["start_s"] for segment in captions]
-                ),
-                default=0,
-            )
             scale_names = {
                 "relative": "相对尺度",
                 "metric_estimated": "模型估计米制",
@@ -123,7 +106,7 @@ def render_overlay(
                 stream.width - 24,
             )
             line_height = int(font_size * 1.5)
-            panel_height = (maximum_caption_lines + len(legend) + 1) * line_height + 16
+            panel_height = (len(legend) + 1) * line_height + 16
             output.height = (stream.height + panel_height + 1) // 2 * 2
             first_pts = None
             if clip:
@@ -174,9 +157,6 @@ def render_overlay(
                     f"R {int(hands.valid[count, 1])}"
                 )
                 lines = [status, *legend]
-                for segment, wrapped in caption_lines:
-                    if segment["start_s"] <= timestamp < segment["end_s"]:
-                        lines.extend(wrapped)
                 y = stream.height + 4
                 for text in lines:
                     draw.text((12, y + 3), text, font=font, fill="white")

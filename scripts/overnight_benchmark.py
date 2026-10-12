@@ -393,7 +393,7 @@ def estimate(state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     measured = totals["completed_video_hours"] / wall_hours if wall_hours > 0 else None
     reasons = []
     stages = config.get("stages", {})
-    for stage in ("calibration", "camera", "hands", "caption"):
+    for stage in ("calibration", "camera", "hands"):
         if not stages.get(stage, {}).get("backend") or stages[stage]["backend"] == "imported":
             reasons.append(f"{stage} 未明确配置真实处理后端")
     if totals["cached_tasks"]:

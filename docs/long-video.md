@@ -1,6 +1,6 @@
 # 长视频：公共准备与独立训练片段
 
-这个模式把长视频变成可并行的独立训练片段。原 MP4 保留，每片只记录源帧区间，不批量转码；模型沿用当前本地 GeoCalib、DROID、WiLoR 和字幕服务。默认仍是原来的整视频模式。
+这个模式把长视频变成可并行的独立训练片段。原 MP4 保留，每片只记录源帧区间，不批量转码；模型沿用当前本地 GeoCalib、DROID 和 WiLoR 服务。默认仍是原来的整视频模式。
 
 ## 开启方式
 
@@ -28,7 +28,7 @@ python -m ego_pipeline report --run-dir /path/to/new-run --output /path/to/repor
 
 ## 数据和坐标约定
 
-每个源视频只进行一次内容指纹计算、缓存准备、完整 PTS 索引和标定。源字幕窗口独立推进，每个窗口只算一次，片段仅依赖与自己相交的窗口。GPU 模型在整个运行中持续接片段，不按固定批次反复启动。
+每个源视频只进行一次内容指纹计算、缓存准备、完整 PTS 索引和标定。GPU 模型在整个运行中持续接片段，不按固定批次反复启动。
 
 片段按源 PTS（视频原始时间戳）切分，默认120秒、最长300秒；变帧率按实际时间选边界，尾帧不丢。手部内部按约15秒切任务，随后在整个训练片段上做时序处理，手任务边界不会重置滤波。
 
@@ -36,7 +36,7 @@ python -m ego_pipeline report --run-dir /path/to/new-run --output /path/to/repor
 
 产物增加 `clip_id`、`source_id`、`source_frame_indices` 和 `coordinate_scope=independent_clip`；57D布局不变。`provenance.json` 保存源指纹、帧区间、标定组、父子重切关系和切分原因。`source-plans/` 保存各源的切片计划及预检记录。
 
-字幕始终以源时间轴合并，再裁到片段边界；`source_action_ids` 保留来源动作身份，`source_interval_s` 和 `clipped_by_clip` 标明裁切，不能把两片上的同一动作计为两次。细粒度字幕沿用20秒窗口、2秒重叠、2fps。回放页和可选叠加视频支持直接定位原 MP4 中的片段，并标注独立坐标。
+回放页和可选叠加视频支持直接定位原 MP4 中的片段，并标注独立坐标。
 
 ## 预检与异常
 
@@ -64,14 +64,6 @@ python scripts/profile_wilor_gpu.py --request fixed-600-frame-request.json --con
 
 它输出CPU/CUDA轨迹、显存和命名阶段；模型加载单列。分析器本身影响速度，结果明确不能用于吞吐倍率。
 
-粗字幕也是独立研究工具，默认只准备；显式 `--execute` 才访问已有的本机服务，不启动外部模型：
-
-```bash
-python scripts/benchmark_coarse_caption.py --index /path/to/index.json --caption-config caption.json --output /path/to/new-coarse-run
-```
-
-粗窗口默认240秒、20秒重叠、0.2fps，最多64张图；输出粗任务最长900秒，不用它代替细动作标签。新增调用和失败时间均单列，尚不默认接入几何调度。
-
 ## 实验与验收
 
 ```bash
@@ -90,4 +82,4 @@ python scripts/benchmark_long_video.py prepare --base verified-config.json --man
 
 质量验收先检查源帧/PTS/像素映射、固定内参原始手部数组、57D上游重建、跨片断段和恢复。速度比较要求同片段清单的两个配对都更快、中位总耗时至少降低5%、收益超过基线自身波动且质量通过，否则保持候选关闭。源准备失败、结果缓存、合成输入和提前截止都单独标记，不能当作稳定生产产能。
 
-本页说明接口与复现方式。实际试验数字、失败成本和最新结论只维护 `docs/OPTIMIZATION_LOG.md`。
+本页说明接口与复现方式。实际试验数字和失败成本随运行记录留档，不集中维护在其他文档里。

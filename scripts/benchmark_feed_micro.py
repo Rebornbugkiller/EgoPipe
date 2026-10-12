@@ -178,7 +178,7 @@ def run_micro(requests, config, phase_root, deadline, backend=None, *, clock=tim
                    "--- | ---: | ---:"]
         summary += [f"{row['index']}-{row['mode']} | {row['wall_seconds']:.3f} | "
                     f"{row['wall_excluding_load_seconds']:.3f}" for row in report["trials"]]
-        summary += ["", "只评估手部供料；不是caption推理或完整视频吞吐。源请求与逐项产物只留服务器。"]
+        summary += ["", "只评估手部供料；不是完整视频吞吐。源请求与逐项产物只留服务器。"]
         _write(root / "config.json", config)
         (root / "SUMMARY.md").write_text("\n".join(summary) + "\n")
     return report

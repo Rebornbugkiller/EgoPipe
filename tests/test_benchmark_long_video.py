@@ -245,7 +245,7 @@ def test_templates_and_bridges_use_frozen_code_and_separate_model_files(tmp_path
     (code / "src/ego_pipeline/__init__.py").write_text("# frozen\n")
     (code / "scripts").mkdir()
     for name in ("bounded_gpu_run.py", "overnight_benchmark.py", "run_throughput_pipeline.py",
-                 "start_caption_vllm.sh", "benchmark_long_video.py"):
+                 "benchmark_long_video.py"):
         (code / "scripts" / name).write_text("# frozen entry\n")
     old_bridge = tmp_path / "old-bridge.json"
     old_bridge.write_text(json.dumps({"dtype": "float32", "load_gate_dir": "/old/gates"}))
@@ -255,15 +255,11 @@ def test_templates_and_bridges_use_frozen_code_and_separate_model_files(tmp_path
               "--request", "{request}", "--response", "{response}"],
         env={"PYTHONPATH": "/old/src", "OTHER": "preserved"})
     base.write_text(json.dumps(cfg))
-    driver, service = tmp_path / "driver.json", tmp_path / "service.json"
+    driver = tmp_path / "driver.json"
     driver.write_text(json.dumps({"argv": ["/assets/core/bin/python", "/old/scripts/run_throughput_pipeline.py",
         "--config", "/old/config", "--manifest", "/old/manifest", "--output", "/old/output"],
         "cwd": "/old", "env": {"PYTHONPATH": "/old/src", "OTHER": "preserved"}}))
-    service.write_text(json.dumps({"argv": ["bash", "/old/scripts/start_caption_vllm.sh"], "cwd": "/old",
-                                  "env": {"CAPTION_LOCAL_ONLY": "1", "CAPTION_LOCAL_ROOT": "/mnt/data",
-                                          "CAPTION_ENV": "/assets/caption", "MPLCONFIGDIR": "/old/mpl",
-                                          "YOLO_CONFIG_DIR": "/old/yolo", "EGO_MODEL_LOAD_GATE_DIR": "/old/gates"}}))
-    plan = mod.prepare(base, manifest, root, code_root=code, driver_template=driver, service_template=service)
+    plan = mod.prepare(base, manifest, root, code_root=code, driver_template=driver)
     command = read(root / "runs/abba_A1/command.json")
     assert command["argv"][:2] == ["/assets/core/bin/python", str(code / "scripts/run_throughput_pipeline.py")]
     assert command["cwd"] == str(code)
@@ -275,13 +271,7 @@ def test_templates_and_bridges_use_frozen_code_and_separate_model_files(tmp_path
     assert stage["argv"][stage["argv"].index("--config") + 1] == stage["model_assets"]["bridge_config"]
     assert Path(stage["model_assets"]["bridge_config"]).is_relative_to(root)
     assert read(old_bridge)["load_gate_dir"] == "/old/gates"
-    caption = read(root / "runs/abba_A1/service-command.json")
-    assert caption["argv"] == ["bash", str(code / "scripts/start_caption_vllm.sh")]
-    assert caption["env"]["CAPTION_ENV"] == "/assets/caption"
-    assert caption["env"]["CAPTION_TMPDIR"].startswith("/mnt/data/elvc-")
-    assert caption["env"]["MPLCONFIGDIR"] == str(root / "runs/abba_A1/mpl")
-    assert caption["env"]["YOLO_CONFIG_DIR"] == str(root / "runs/abba_A1/yolo")
-    assert caption["env"]["EGO_MODEL_LOAD_GATE_DIR"] == str(root / "runs/abba_A1/load-gates")
+    assert not (root / "runs/abba_A1/service-command.json").exists()
     assert plan["cpu_budget"] == 64 and plan["cpu_placement"] == "balanced-numa" and plan["disable_thp"]
     (code / "src/ego_pipeline/new.py").write_text("# modified tree\n")
     with pytest.raises(ValueError, match="冻结源码"):

@@ -21,9 +21,3 @@ stages:
   hands:
     backend: imported
     resources: {cpus: 1, gpus: 0, memory_gb: 1}
-  caption:
-    backend: imported
-    window_s: 20
-    overlap_s: 2
-    sample_fps: 2
-    resources: {cpus: 1, gpus: 0, memory_gb: 1}

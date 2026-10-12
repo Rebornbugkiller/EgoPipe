@@ -148,7 +148,7 @@ def test_bounded_upstream_priority_preserves_downstream_progress_and_exports(tmp
 
         def available(self, task):
             kind = StreamingExecutor.kind(task)
-            slots = list(range({'geometry': 3, 'caption': 2, 'cpu': 4}[kind]))
+            slots = list(range({'geometry': 3, 'cpu': 4}[kind]))
             if kind == 'geometry' and task.stage == 'calibration':
                 slots = [0]
             busy = {slot for slot, old, result in self.pending if StreamingExecutor.kind(old) == kind}

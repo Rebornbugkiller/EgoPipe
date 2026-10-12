@@ -64,7 +64,7 @@ def prepare(project: Path, wheelhouses: dict[str, Path], output: Path, version: 
     output.mkdir(parents=True, exist_ok=False)
     assets, environments = [], []
     imports = {"core": ["numpy", "scipy", "ray", "av"], "wilor": ["torch", "cv2", "ultralytics", "scipy"],
-               "droid": ["torch", "lietorch", "droid_backends"], "caption": ["torch", "vllm", "transformers"]}
+               "droid": ["torch", "lietorch", "droid_backends"]}
     for name, wheelhouse in wheelhouses.items():
         mirror = output / "wheelhouses" / name
         report = mirror_wheels(wheelhouse, mirror)
@@ -78,12 +78,6 @@ def prepare(project: Path, wheelhouses: dict[str, Path], output: Path, version: 
     assets.append(asset(project / "weights/wilor", "weights/wilor", excluded_parts=(".download-parts",)))
     assets.append(asset(project / "weights/geocalib-parallel-pinhole.tar", "weights/geocalib-parallel-pinhole.tar"))
     assets.append(asset(project / "checkpoints/droid", "checkpoints/droid"))
-    caption = "weights/Qwen3-VL-8B-Instruct/1610d9f98460d59272cd9963efdf92f0cd3c8dc9"
-    assets.append(asset(project / caption, caption))
-    for name in ["torchinductor", "triton", "vllm", "vllm-config"]:
-        source = project / "cache" / ("caption-" + name)
-        if source.exists() and any(p.is_file() for p in source.rglob("*")):
-            assets.append(asset(source, "cache/" + name, compiled_cache=True))
     manifest = {"schema_version": 1, "version": version, "assets": assets, "environments": environments,
                 "started_at": started, "finished_at": time.time(), "wall_seconds": time.time() - started,
                 "empty_runtime_caches_created_fresh": ["hf", "torch", "torch-extensions", "cuda", "xdg"]}

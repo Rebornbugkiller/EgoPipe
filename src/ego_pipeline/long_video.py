@@ -12,47 +12,20 @@ from pathlib import Path
 from .config import source_version, validate_long_video
 from .contracts import digest
 from .executor import make_executor
-from .media import caption_windows
 from .model_versions import freeze_model_versions
 from .store import artifact, write_json
 from .streaming import (
-    CAPTION_STAGES,
     _fingerprint,
-    block_caption_branch,
-    caption_gate_failure,
-    embodied_enabled,
-    make_caption_ready_gate,
     make_task,
     run_lock,
 )
 from .video_segments import bisect_video_segment, hand_frame_ranges, plan_video_segments
 
 
-def project_captions(value, clip):
-    """保留源动作身份；裁切只改变本片可见区间，不制造新动作。"""
-    result = deepcopy(value)
-    result["clip"] = clip
-    result["segments"] = []
-    for row in value["segments"]:
-        left, right = max(row["start_s"], clip["start_s"]), min(row["end_s"], clip["end_s"])
-        if left >= right:
-            continue
-        ids = row.get("source_action_ids") or [digest({
-            "source": clip["source_id"],
-            **{k: row[k] for k in ("start_s", "end_s", "hand", "action", "object", "caption")},
-        })]
-        result["segments"].append({**row, "start_s": left, "end_s": right,
-            "source_action_ids": ids,
-            "source_interval_s": row.get("source_interval_s", [row["start_s"], row["end_s"]]),
-            "clipped_by_clip": bool(row.get("clipped_by_clip"))
-                               or left != row["start_s"] or right != row["end_s"]})
-    return result
-
-
 def _context(session, *, parent=None):
     return {"session": session, "parent": parent, "upstream": {}, "pending": set(),
             "scheduled": set(), "results": {}, "errors": [], "hands_by_start": {},
-            "captions_by_number": {}, "hand_next": 0, "caption_next": 0}
+            "hand_next": 0}
 
 
 def _prepare_source(session, config, cache, queued_at):
@@ -91,8 +64,6 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         config["_logical_stage_config"] = {
             name: semantic_config(value) for name, value in config["stages"].items()
         }
-    caption_ready = make_caption_ready_gate()
-    embodied = embodied_enabled(config)
     options, limits = config["long_video"], config["streaming"]
     version, run_id = source_version(), uuid.uuid4().hex
     executor = shared_executor or make_executor(str(config.get("task_store_root") or root), config)
@@ -110,13 +81,13 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
     waiting, clips_waiting = deque(sessions), deque()
     last_admitted_source = None
     sources, clips, fingerprints, running = {}, {}, {}, {}
-    stages = deque(("index", "calibration", "camera", "hands", "caption_plan", "caption"))
+    stages = deque(("index", "calibration", "camera", "hands"))
     summary = {"run_id": run_id, "started_at": started, "config": config, "code_version": version,
                "scheduler": "long_video", "sessions": {}, "sources": {}, "task_count": 0,
                "cached_tasks": 0, "executed_video_hours": 0.0, "peak_active_sessions": 0,
                "peak_in_flight": 0, "termination_reason": "completed", "task_metrics": [],
                "initialization_seconds": time.time() - started, "excluded_video_hours": 0.0,
-               "source_preparation": [], "caption_outputs": {}}
+               "source_preparation": []}
 
     def persist():
         summary["active_sessions"], summary["active_sources"] = len(clips), len(sources)
@@ -148,51 +119,24 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                  source_index_key=source["upstream"]["index"])
         return c
 
+    def source_errors(c):
+        """源级致命错误：指纹、索引或标定失败，片段无法再推进几何。"""
+        if c["parent"] is None:
+            return [e for e in c["errors"]
+                    if e.get("stage") in {"fingerprint", "index", "calibration"}]
+        return [e for e in sources[c["parent"]]["errors"]
+                if e.get("stage") in {"fingerprint", "index", "calibration"}]
+
     def refresh_clip(c):
         source = sources[c["parent"]]
-        if source.get("caption_blocked") and "caption_export" not in c["scheduled"]:
-            error = source["caption_blocked"]
-            block_caption_branch(c, error["stage"], error["error"])
         if "calibration_path" in source:
             c["calibration_path"] = source["calibration_path"]
             c["upstream"]["calibration"] = source["upstream"]["calibration"]
         if "calibration" in source["results"] and source["results"]["calibration"]["status"] != "succeeded":
             if source["results"]["calibration"] not in c["errors"]:
                 c["errors"].append(source["results"]["calibration"])
-        if embodied:
-            plan_result = source["results"].get("caption_plan")
-            if (plan_result and plan_result["status"] != "succeeded" and not c.get("caption_blocked")
-                    and plan_result not in c["errors"]):
-                c["errors"].append(plan_result)
-            if "caption_plan_path" not in source:
-                return
-            c["caption_plan_path"] = source["caption_plan_path"]
-            c["upstream"]["caption_plan"] = source["upstream"]["caption_plan"]
-        clip = c["session"]["clip"]
-        required = [i for i, w in enumerate(source["windows"])
-                    if w is None or (w.get("owned_start_s", w["start_s"]) < clip["end_s"]
-                                     and w.get("owned_end_s", w["end_s"]) > clip["start_s"])]
-        # 最多 6 秒的接缝复核可能改动 clip 边缘；一起等邻近上下文，仍不等整源。
-        context_windows = ([i for i, w in enumerate(source["windows"])
-                            if w["start_s"] < clip["end_s"] + 3 and w["end_s"] > clip["start_s"] - 3]
-                           if embodied else required)
-        complete = all(i in source["caption_results"] for i in context_windows)
-        for i in required:
-            r = source["caption_results"].get(i)
-            if r and r["status"] != "succeeded" and r not in c["errors"]:
-                c["errors"].append(r)
-        if complete and all(source["caption_results"][i]["status"] == "succeeded" for i in required):
-            successes = [i for i in context_windows if source["caption_results"][i]["status"] == "succeeded"]
-            c["caption_paths"] = [artifact(source["caption_results"][i], "captions") for i in successes]
-            c["caption_context_failures"] = [{"window": source["windows"][i],
-                "task_key": source["caption_results"][i]["task_key"]}
-                for i in context_windows if i not in successes]
-            for i in successes:
-                c["upstream"][f"caption_{i}"] = source["caption_results"][i]["task_key"]
 
     def ready(c, stage):
-        if stage in CAPTION_STAGES and c.get("caption_blocked"):
-            return None
         if "fingerprints" not in c:
             return None
         if stage == "index":
@@ -202,22 +146,6 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         if c["parent"] is None:
             if stage == "calibration":
                 return {} if stage not in c["scheduled"] else None
-            if stage == "caption_plan":
-                return {} if embodied and stage not in c["scheduled"] else None
-            if stage == "caption" and c["caption_next"] < len(c.get("windows", [])):
-                w = c["windows"][c["caption_next"]]
-                return {} if w is None else {"window": w, "frame_start": w["frame_start"], "frame_end": w["frame_end"]}
-            if (stage == "caption_export" and embodied and "caption_plan_path" in c
-                    and stage not in c["scheduled"] and len(c["caption_results"]) == len(c["windows"])
-                    and all(r["status"] == "succeeded" for r in c["caption_results"].values())):
-                c["caption_paths"] = [artifact(c["caption_results"][i], "captions")
-                                      for i in sorted(c["caption_results"])]
-                return {}
-            return None
-        if stage == "caption_export":
-            return ({} if embodied and "caption_paths" in c and stage not in c["scheduled"] else None)
-        # 字幕失败仅关闭该片段的导出；几何仍运行完并进入缓存。
-        if any(e.get("stage") not in CAPTION_STAGES for e in c["errors"]):
             return None
         if "calibration_path" not in c:
             return None
@@ -232,8 +160,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         temporal = config["stages"]["hand_temporal"]["enabled"]
         if stage == "hand_temporal" and temporal:
             return {} if stage not in c["scheduled"] else None
-        if (stage == "export" and not c["errors"] and "camera_path" in c and "caption_paths" in c
-                and (not embodied or "caption_export_path" in c)
+        if (stage == "export" and not c["errors"] and "camera_path" in c
                 and (not temporal or "hand_temporal_path" in c) and stage not in c["scheduled"]):
             return {}
         return None
@@ -249,38 +176,17 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             "elapsed_s": result.get("elapsed_s"), "metrics": result.get("metrics", {}),
             "execution": result.get("execution", {})})
         c["results"][stage] = result
-        if stage == "caption_export":
-            summary["caption_outputs"][sid] = result
-        if stage == "caption":
-            c["caption_results"][number] = result
         if result["status"] != "succeeded":
-            # 字幕单窗失败只影响覆盖该窗的片段；其余源窗口仍继续。
-            if stage != "caption":
-                c["errors"].append(result)
+            c["errors"].append(result)
             return
         if stage in {"index", "calibration", "camera"}:
             c[f"{stage}_path"], c["upstream"][stage] = artifact(result, stage), task.key
         if stage == "index":
             c["index"] = json.loads(Path(c["index_path"]).read_text())
             if c["parent"] is None:
-                cap = config["stages"]["caption"]
-                if not embodied:
-                    c["windows"] = ([None] if cap["backend"] == "imported" else
-                        caption_windows(c["index"], cap["window_s"], cap["overlap_s"], cap["sample_fps"]))
                 add_segments(c, plan_video_segments(c["index"], target_s=options["target_s"], max_s=options["max_s"]))
             else:
                 c["hand_ranges"] = hand_frame_ranges(c["index"], window_s=options["hand_chunk_s"])
-        elif stage == "caption_plan":
-            c["caption_plan_path"] = artifact(result, "caption_plan")
-            c["upstream"][stage] = task.key
-            c["windows"] = json.loads(Path(c["caption_plan_path"]).read_text())["windows"]
-        elif stage == "caption":
-            c["upstream"][f"caption_{number}"] = task.key
-        elif stage == "caption_export":
-            c["caption_export_path"] = artifact(result, "captions")
-            c["tasks_path"] = artifact(result, "tasks")
-            c["upstream"][stage] = task.key
-            summary["caption_outputs"][sid] = result
         elif stage == "hands":
             start = task.inputs["frame_start"]
             c["hands_by_start"][start], c["upstream"][f"hands_{start}"] = artifact(result, "hands"), task.key
@@ -319,8 +225,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         if c["errors"] and not leaves:
             status = "failed"
         elif leaves and all(s == "succeeded" for s in statuses):
-            caption_result = c["results"].get("caption_export", {})
-            status = "partial_success" if caption_result.get("status") == "failed" else "succeeded"
+            status = "succeeded"
         elif any(s == "succeeded" for s in statuses):
             status = "partial_success"
         elif statuses and all(s == "failed" for s in statuses):
@@ -331,10 +236,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             "errors": c["errors"], "duration_s": c.get("index", {}).get("duration_s"),
             "completed_video_hours": sum(summary["sessions"].get(sid, {}).get("video_hours", 0)
                 for sid in leaves if summary["sessions"].get(sid, {}).get("status") == "succeeded"),
-            "motion_precheck": c.get("index", {}).get("motion_precheck"), "excluded_video_hours": 0.0,
-            "caption_result": c["results"].get("caption_export"),
-            "caption_plan_path": c.get("caption_plan_path"),
-            "caption_failures": [r for r in c.get("caption_results", {}).values() if r["status"] != "succeeded"]}
+            "motion_precheck": c.get("index", {}).get("motion_precheck"), "excluded_video_hours": 0.0}
 
     try:
         while waiting or sources or clips or clips_waiting or running or fingerprints:
@@ -345,7 +247,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             while waiting and now < admission and len(sources) < options["source_slots"]:
                 session = waiting.popleft()
                 c = _context(session.to_dict())
-                c.update(source=session, is_long_source=True, leaves={}, caption_results={}, admitted_at=time.time())
+                c.update(source=session, is_long_source=True, leaves={}, admitted_at=time.time())
                 sources[session.session_id] = c
             for sid, c in sources.items():
                 if (len(fingerprints) >= limits["fingerprint_slots"]
@@ -384,20 +286,12 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                 changed = False
                 priority = limits.get("geometry_priority_stages", [])
                 ordered = [s for s in stages if s in priority] + [s for s in stages if s not in priority]
-                for stage in ("export", "caption_export", "hand_temporal", *ordered):
-                    candidates = (list(clips.items()) + list(sources.items()) if stage == "caption_export"
-                                  else list(sources.items()) + list(clips.items()))
+                for stage in ("export", "hand_temporal", *ordered):
+                    candidates = list(sources.items()) + list(clips.items())
                     # 每次提交把对应上下文移至其队尾，避免长片的手任务占满入口。
                     for sid, c in candidates:
                         extra = ready(c, stage)
                         if extra is None:
-                            continue
-                        if stage in CAPTION_STAGES and not caption_ready():
-                            failure = caption_gate_failure()
-                            if failure:
-                                error = block_caption_branch(c, stage, failure)
-                                if stage == "caption_export":
-                                    summary["caption_outputs"][sid] = error
                             continue
                         task = make_task(sid, stage, c, config, version, extra)
                         if task.key in running:
@@ -406,15 +300,12 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                             executor.mark_ready(task)
                         if not executor.capacity(task):
                             continue
-                        number = c["caption_next"] if stage == "caption" else None
                         executor.submit(task)
-                        running[task.key] = (task, c, number)
+                        running[task.key] = (task, c)
                         c["scheduled"].add(stage)
                         c["pending"].add(task.key)
                         if stage == "hands":
                             c["hand_next"] += 1
-                        if stage == "caption":
-                            c["caption_next"] += 1
                         collection = sources if c["parent"] is None else clips
                         collection[sid] = collection.pop(sid)
                         if stage in stages:
@@ -428,27 +319,27 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             summary["peak_in_flight"] = max(summary["peak_in_flight"], len(running) + len(fingerprints))
             result = executor.wait_one(timeout_s=0.05)
             if result is not None:
-                task, c, number = running.pop(result["task_key"])
-                finish(task, result, c, number)
+                task, c = running.pop(result["task_key"])
+                finish(task, result, c, None)
                 persist()
             for sid, c in list(clips.items()):
                 geometry_done = ("camera_path" in c and "hand_ranges" in c
                     and len(c["hands_by_start"]) == len(c["hand_ranges"])
                     and (not config["stages"]["hand_temporal"]["enabled"] or "hand_temporal_path" in c))
-                geometry_failed = any(e.get("stage") not in CAPTION_STAGES for e in c["errors"])
-                if not c["pending"] and (sid in summary["sessions"] or c["errors"] and (geometry_done or geometry_failed)):
+                # 几何失败（含缓冲区容量拒绝）后片段等不到完整几何，必须就地结算；
+                # 源级致命错误同样让片段拿不到必需上游，一起纳入。
+                geometry_failed = bool(c["errors"]) or bool(source_errors(c))
+                if not c["pending"] and (sid in summary["sessions"] or (c["errors"] and (geometry_done or geometry_failed))):
                     close_clip(sid, c)
             for sid, c in list(sources.items()):
                 if c["pending"] or sid in fingerprints.values():
                     continue
-                children_finished = all(cid in summary["sessions"] for cid in c["leaves"])
-                caption_finished = "windows" in c and len(c["caption_results"]) == len(c["windows"])
-                if embodied and caption_finished:
-                    caption_finished = ("caption_export" in c["results"]
-                        or any(r["status"] != "succeeded" for r in c["caption_results"].values()))
-                fatal = bool(c.get("caption_blocked")) or any(
-                    e.get("stage") in {"fingerprint", "index", "caption_plan"} for e in c["errors"])
-                if not ((fatal or caption_finished) and children_finished):
+                # 索引前失败（指纹/索引）说明永远不会切出片段，直接结算；
+                # 否则必须等所有片段（含失败）收口，且不能把空 leaves 当成"全部收口"。
+                fatal = any(e.get("stage") in {"fingerprint", "index"} for e in c["errors"])
+                children_finished = bool(c["leaves"]) and all(
+                    cid in summary["sessions"] for cid in c["leaves"])
+                if not (fatal or children_finished):
                     continue
                 summary["sources"][sid] = source_result(c, True)
                 if cache is not None and "fingerprints" in c:
