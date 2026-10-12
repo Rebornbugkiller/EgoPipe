@@ -154,6 +154,7 @@ sample_sources.json
 !/tests/test_geometry.py
 !/tests/test_geometry_stage_slots.py
 !/tests/test_gpu_feed_integration.py
+!/tests/test_gpu_feed_node.py
 !/tests/test_gpu_feed_summary.py
 !/tests/test_hand_comparison.py
 !/tests/test_hand_temporal.py
