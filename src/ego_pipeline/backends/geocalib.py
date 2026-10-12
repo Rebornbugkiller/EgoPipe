@@ -85,6 +85,12 @@ class GeoCalibBackend:
         )
         with gpu_execution_lock(self.config), torch.inference_mode():
             model = self._load()
+            # GeoCalib 的 NMF2D 用 torch.rand 生成随机初始基再迭代，不固定种子时
+            # 同一输入每次的焦距会有约 1% 浮动，下游按阈值取合的帧会随之翻转。
+            seed = self.config.get("seed")
+            if seed is not None:
+                torch.manual_seed(int(seed))
+                torch.cuda.manual_seed_all(int(seed))
             result = model.calibrate(
                 inputs.to(self.config.get("device", "cuda")), camera_model="pinhole", shared_intrinsics=True
             )
