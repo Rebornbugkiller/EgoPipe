@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -136,6 +137,11 @@ class DroidBackend:
         # Ray 分配的 CUDA_VISIBLE_DEVICES 内第 0 张卡，与官方 Droid 固定 cuda:0 一致。
         if torch.multiprocessing.get_start_method(allow_none=True) is None:
             torch.multiprocessing.set_start_method("spawn")
+        # DROID-SLAM 的稠密 BA 在 CUDA 上用非确定归约顺序，同一输入两次的位姿
+        # 会有约 1e-1 量级的浮动；开启后改用确定版 kernel（可能变慢）。
+        if self.config.get("deterministic"):
+            os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+            torch.use_deterministic_algorithms(True, warn_only=True)
         intrinsics = np.array([camera[k] for k in ("fx", "fy", "cx", "cy")], dtype=np.float32)
         resized, cropped, adjusted = resize_geometry(
             camera["height"], camera["width"], intrinsics, int(self.config.get("target_pixels", 384 * 512))
