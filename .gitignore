@@ -106,6 +106,7 @@ sample_sources.json
 !/scripts/check_decoder_pixels.py
 !/scripts/check_storage.py
 !/scripts/compare_overnight_geometry.py
+!/scripts/analyze_hand_failures.py
 !/scripts/diagnose_node_local.py
 !/scripts/download_wilor_assets.py
 !/scripts/launch_throughput_round.py
@@ -158,6 +159,7 @@ sample_sources.json
 !/tests/test_gpu_feed_node.py
 !/tests/test_gpu_feed_summary.py
 !/tests/test_hand_comparison.py
+!/tests/test_hand_diagnostics.py
 !/tests/test_hand_temporal.py
 !/tests/test_hand_temporal_benchmark.py
 !/tests/test_launch_throughput_round.py

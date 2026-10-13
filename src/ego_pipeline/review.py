@@ -11,6 +11,7 @@ import av
 import numpy as np
 
 from .geometry import GeometryError, load_camera_track, load_hand_track, scales_compatible
+from .hand_diagnostics import REASON_LABELS, failure_reasons
 
 
 def _json(path: str | Path) -> dict[str, Any]:
@@ -120,6 +121,7 @@ def create_review(
     source = Path(video_path).expanduser().resolve(strict=True)
     camera = load_camera_track(camera_path)
     hands = load_hand_track(hands_path)
+    reasons, reason_source = failure_reasons(hands)
     if not len(camera.timestamps_s):
         raise GeometryError("空轨迹无法生成回放")
     if not np.array_equal(camera.timestamps_s, hands.timestamps_s):
@@ -146,6 +148,7 @@ def create_review(
                 "camera_valid": bool(camera.valid[index]),
                 "hand_valid": hands.valid[index].tolist(),
                 "hand_inferred": hands.inferred[index].tolist(),
+                "hand_invalid_reason": reasons[index].tolist(),
                 "segment_id": int(camera.segment_ids[index]),
                 "camera_position": camera.positions[index].tolist() if camera.valid[index] else None,
                 "projected_joints": _project_joints(
@@ -167,6 +170,8 @@ def create_review(
         "projection": projection,
         "camera_scale": {"status": camera.scale_status, "id": camera.scale_id},
         "hand_scale": {"status": hands.scale_status, "id": hands.scale_id},
+        "hand_invalid_reason_source": reason_source,
+        "hand_invalid_reason_labels": REASON_LABELS,
         "world_fusion_allowed": scales_compatible(camera, hands),
         "frames": frames,
     }
@@ -291,7 +296,10 @@ function updateText(frame, time, stale, force){
   if(key === lastTextKey) return;
   lastTextAt = now; lastTextKey = key;
   $('time').textContent = `播放 ${current.toFixed(2)} 秒 · 源 PTS ${current.toFixed(2)} 秒 · 标注帧 ${frame.frame_index} · 标注 PTS ${annotation.toFixed(2)} 秒`;
-  $('status').textContent = `相机：${frame.camera_valid ? '有效' : '无效'}\n左手：${statusText(frame.hand_valid[0],frame.hand_inferred[0])}\n右手：${statusText(frame.hand_valid[1],frame.hand_inferred[1])}\n轨迹段：${frame.segment_id}\n${stale ? '当前时刻无邻近采样标注，已隐藏叠加' : '回放采样偏差：'+drift.toFixed(3)+' 秒'}`;
+  const reason = frame.hand_invalid_reason || [-1, -1];
+  const labels = data.hand_invalid_reason_labels || {};
+  const handStatus = (side) => `${statusText(frame.hand_valid[side],frame.hand_inferred[side])} · ${labels[String(reason[side])] || '未知'}`;
+  $('status').textContent = `相机：${frame.camera_valid ? '有效' : '无效'}\n左手：${handStatus(0)}\n右手：${handStatus(1)}\n轨迹段：${frame.segment_id}\n${stale ? '当前时刻无邻近采样标注，已隐藏叠加' : '回放采样偏差：'+drift.toFixed(3)+' 秒'}`;
 }
 function seekFrame(step){ if(!data || !data.frames.length) return; video.pause(); const i = Math.max(0,Math.min(data.frames.length-1,frameIndex+step)); video.currentTime = Math.max(0,data.frames[i].timestamp_s-data.video_start_s-offset()); draw(); updateText(data.frames[i], sourceTime(), false, true); }
 $('play').addEventListener('click',()=> { if(video.paused) video.play().catch(error => {$('notice').textContent='播放失败：'+error.message;}); else video.pause(); });

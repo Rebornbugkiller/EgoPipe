@@ -13,6 +13,7 @@ import numpy as np
 
 from ..decoding import validate_decoder_threads
 from ..geometry import HandTrack, save_hand_track
+from ..hand_diagnostics import HandReason
 from .common import (
     BackendError,
     add_repo,
@@ -298,6 +299,14 @@ class WiLoRBackend:
         orientations = np.full((n, 2, 3, 3), np.nan)
         valid = np.zeros((n, 2), dtype=bool)
         extras = {
+            "invalid_reason": np.full((n, 2), HandReason.NOT_PROCESSED, dtype=np.int8),
+            "detector_processed": np.zeros((n, 2), dtype=bool),
+            "detection_max_score": np.full((n, 2), np.nan),
+            "detection_threshold": np.array(float(self.config.get("detection_threshold", 0.3))),
+            "max_projection_rmse_px": np.array(float(self.config.get("max_projection_rmse_px", 25))),
+            "raw_keypoints_2d_crop": np.full((n, 2, 21, 2), np.nan),
+            "crop_center": np.full((n, 2, 2), np.nan),
+            "crop_size": np.full((n, 2), np.nan),
             "raw_joints_canonical": np.full((n, 2, 21, 3), np.nan),
             "raw_mano_global_orient": np.full((n, 2, 3, 3), np.nan),
             "raw_mano_hand_pose": np.full((n, 2, 15, 3, 3), np.nan),
@@ -377,20 +386,36 @@ class WiLoRBackend:
                 extras["raw_mano_hand_pose"][frame_index, side] = raw_pose[item]
                 extras["raw_mano_betas"][frame_index, side] = raw_betas[item]
                 extras["raw_crop_camera"][frame_index, side] = raw_cameras[item]
+                extras["raw_keypoints_2d_crop"][frame_index, side] = raw_2d[item]
+                extras["crop_center"][frame_index, side] = centers[item]
+                extras["crop_size"][frame_index, side] = sizes[item]
                 try:
                     points, rotation, translation, error = camera_space_hand(
                         raw_joints[item], raw_2d[item], raw_orient[item], centers[item], float(sizes[item]),
                         side == 1, camera,
                     )
-                except BackendError:
+                except BackendError as exc:
+                    extras["invalid_reason"][frame_index, side] = HandReason.GEOMETRY_INVALID
+                    with crop_lock:
+                        metrics["geometry_invalid_count"] = metrics.get("geometry_invalid_count", 0) + 1
+                        # 有界摘要只放 metrics，避免异常文本进入逐帧数组。
+                        summaries = metrics.setdefault("geometry_error_summaries", [])
+                        if len(summaries) < 8:
+                            summaries.append({"frame_index": start + frame_index, "side": side,
+                                              "message": str(exc)[:240]})
                     continue
                 extras["translation_camera"][frame_index, side] = translation
                 extras["projection_rmse_px"][frame_index, side] = error
                 if error > float(self.config.get("max_projection_rmse_px", 25)):
+                    extras["invalid_reason"][frame_index, side] = HandReason.PROJECTION_RMSE
                     continue
                 joints[frame_index, side] = points
                 orientations[frame_index, side] = rotation
                 valid[frame_index, side] = True
+                extras["invalid_reason"][frame_index, side] = (
+                    HandReason.DETECTOR_AMBIGUOUS_SELECTED
+                    if extras["detection_count"][frame_index, side] > 1 else HandReason.NONE
+                )
             with crop_lock:
                 metrics["geometry_wall_s"] += time.perf_counter() - geometry_started
             if feed:
@@ -559,8 +584,14 @@ class WiLoRBackend:
                 local_index = index - start
                 for side in range(2):
                     candidates = np.flatnonzero(classes == side)
+                    extras["detector_processed"][local_index, side] = True
                     extras["detection_count"][local_index, side] = len(candidates)
-                    if not len(candidates) or (len(candidates) > 1 and ambiguity == "reject"):
+                    if not len(candidates):
+                        extras["invalid_reason"][local_index, side] = HandReason.DETECTOR_NO_BOX
+                        continue
+                    extras["detection_max_score"][local_index, side] = np.max(scores[candidates])
+                    if len(candidates) > 1 and ambiguity == "reject":
+                        extras["invalid_reason"][local_index, side] = HandReason.DETECTOR_AMBIGUOUS
                         continue
                     item = candidates[np.argmax(scores[candidates])]
                     selected.append(item)

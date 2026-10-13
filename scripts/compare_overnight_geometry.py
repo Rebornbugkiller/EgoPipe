@@ -29,6 +29,14 @@ CORE = {
     "scale_id",
 }
 EXTRAS = {
+    "invalid_reason",
+    "detector_processed",
+    "detection_max_score",
+    "detection_threshold",
+    "max_projection_rmse_px",
+    "raw_keypoints_2d_crop",
+    "crop_center",
+    "crop_size",
     "raw_joints_canonical",
     "raw_mano_global_orient",
     "raw_mano_hand_pose",
@@ -231,11 +239,15 @@ def field_label(stage: str, key: str) -> str:
 def field_group(stage: str, key: str) -> str:
     if stage != "hands":
         return stage
+    if key in {"extra/invalid_reason", "extra/max_projection_rmse_px"}:
+        return "hands_diagnostics"
     if key.startswith("extra/raw_") and key != "extra/raw_mano_convention":
         return "hands_raw_prediction"
     if key in {"timestamps_s", "valid", "inferred"}:
         return "hands_timeline_and_masks"
-    if key in {"extra/detection_count", "extra/detection_score", "extra/box_xyxy"}:
+    if key in {"extra/detection_count", "extra/detection_score", "extra/box_xyxy",
+               "extra/detection_max_score", "extra/detector_processed", "extra/detection_threshold",
+               "extra/crop_center", "extra/crop_size"}:
         return "hands_detection"
     if key in {
         "joints_camera",

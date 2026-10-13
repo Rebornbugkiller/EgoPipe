@@ -61,7 +61,7 @@ rotations  最大差 0.46325177  非零 32400/32400
 
 ## 为什么这个差异"看得见"
 
-`hands` 阶段有个硬门槛 `max_projection_rmse_px`（默认 25）。camera 位姿一抖，投影 RMSE 就在阈值附近浮动，判定随之翻转。
+`hands` 阶段有个硬门槛 `max_projection_rmse_px`（默认 25）。内参一抖，投影 RMSE 就在阈值附近浮动，判定随之翻转。hands 阶段依赖帧索引和标定，不依赖 camera 位姿；RMSE 只由原始手部预测与内参计算。
 
 实测一次对比里 8 个差异帧**全部**落在阈值 ±0.5 px 内：
 
