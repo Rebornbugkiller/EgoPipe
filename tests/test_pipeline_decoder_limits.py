@@ -138,8 +138,10 @@ def test_droid_two_passes_keep_pixels_pts_order_and_ignore_request_override(tmp_
            "calibration": {"source": "provided", "camera": camera}, "decoder_threads": 16}
     artifacts = []
     for threads in (0, 4):
+        # 本用例验证两遍真实解码；缓存路径由 test_prepared_frames 覆盖。
         backend = droid.DroidBackend({"weights": str(weights), "decoder_threads": threads,
-                                      "buffer": 128, "warmup": 1, "target_pixels": 96 * 96})
+                                      "buffer": 128, "warmup": 1, "target_pixels": 96 * 96,
+                                      "prepared_frame_cache": False})
         for repetition in range(2):
             artifacts.append(backend.run({**req, "output_dir": str(tmp_path / f"out-{threads}-{repetition}")}))
             assert backend.last_metrics["decoder_threads"] == threads

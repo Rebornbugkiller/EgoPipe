@@ -46,12 +46,12 @@ python -m ego_pipeline report --run-dir /path/to/new-run --output /path/to/repor
 
 截止时未完成的工作不会写成成功。模型进程的硬超时和清理由原有实验监督器负责；本地线程调试不能替代 Linux 进程监督。中断时可能保留缓存供审计，不能在工作进程尚未退出时强删。
 
-## 默认关闭的候选
+## 后端候选与默认项
 
 这些配置加到对应实际模型后端配置中；若使用 `resident_command`，应修改其冻结的模型桥接配置，而不是只改外层命令。
 
-- GeoCalib：`sampled_seek: true`，按原索引定位选中的帧，同一解码环境核验 PTS。短视频可能因反复打开容器变慢。
-- DROID：`prepared_frame_cache: true`，另提供已存在的节点本地目录 `prepared_frame_cache_dir`。默认内存256MiB、总载荷上限8GiB，可用 `prepared_frame_cache_memory_bytes/prepared_frame_cache_max_bytes` 调整。只缓存本请求第一次缩放后的 uint8 输入及内参；第二遍重放；成功和异常均清理。达到上限明确报错，不丢帧。
+- GeoCalib：`sampled_seek: true`（默认关闭），按原索引定位选中的帧，同一解码环境核验 PTS。短视频可能因反复打开容器变慢。
+- DROID：`prepared_frame_cache` **默认开启**，只缓存本请求第一次缩放后的 uint8 输入及内参，第二遍重放，成功和异常均清理。默认落节点本地临时目录（`TMPDIR` 下），可用 `prepared_frame_cache_dir` 指定已有目录；内存预算默认 256MiB，超出部分落到该目录。未显式给 `prepared_frame_cache_max_bytes` 时按本次实际占用自动定容，载荷超过 16GiB 的整条长视频自动退回两遍解码，不让默认值把原本能跑的长视频变成失败；显式给上限时超限仍然明确报错，不丢帧。显式 `false` 可关掉。
 - WiLoR：`crop_identity_candidate: true` 配合 `crop_inplace_candidate: true`，后者复用正半径 Gaussian 输出数组。只在审计通过的依赖版本/编译扩展上可用；两项默认关闭，不能在未通过质量和整链路验证时直接推广。
 
 时序多项式拟合系数按设计矩阵的完整字节缓存，最多1024项；低命中时自动停止缓存，不四舍五入时间，不改窗口或滤波语义。

@@ -55,14 +55,29 @@ def test_cache_rejects_bad_or_incomplete_data_and_cleans(tmp_path, failure):
 
 @pytest.mark.parametrize("config", [
     {"prepared_frame_cache": "true"},
-    {"prepared_frame_cache": True},
     {"prepared_frame_cache": True, "prepared_frame_cache_memory_bytes": -1},
     {"prepared_frame_cache": True, "prepared_frame_cache_max_bytes": True},
 ])
 def test_cache_configuration_is_explicit_and_bounded(config):
-    assert cache_settings({}) is None
+    # 默认开启；只有显式 false 才关掉，非法类型仍然拒绝。
+    settings = cache_settings({})
+    assert settings is not None and settings["max_bytes"] > 0
+    assert cache_settings({"prepared_frame_cache": False}) is None
     with pytest.raises(BackendError):
         cache_settings(config)
+
+
+def test_cache_budget_sizes_to_request_and_skips_oversized_videos(tmp_path):
+    # 未显式给上限时按本次实际占用定容，短片段不会被默认上限挡住。
+    settings = cache_settings({}, frames=100, frame_bytes=1000)
+    assert settings["max_bytes"] >= 100 * 1000
+    # 超出默认上限的整条长视频直接放弃缓存，让两遍解码继续跑而不是失败。
+    assert cache_settings({}, frames=10**9, frame_bytes=1000) is None
+    # 显式目录仍然要校验存在性。
+    explicit = cache_settings({"prepared_frame_cache_dir": str(tmp_path)})
+    assert explicit["directory"] == str(tmp_path)
+    with pytest.raises(BackendError):
+        cache_settings({"prepared_frame_cache_dir": str(tmp_path / "missing")})
 
 
 @pytest.mark.parametrize("failure", [None, "track", "terminate", "initialization", "budget"])

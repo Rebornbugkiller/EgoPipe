@@ -13,21 +13,45 @@ import numpy as np
 
 from .common import BackendError
 
+# 默认开启：DROID 每个视频要解码两遍，缓存首遍给 terminate 重放，实测省约 15%。
+# 预算按请求实际占用自动定容；超过该上限时放弃缓存（两遍解码仍然正确，只是慢），
+# 不让默认值把原本能跑的长视频变成失败。
+DEFAULT_MAX_BYTES = 16 << 30
 
-def cache_settings(config):
-    enabled = config.get("prepared_frame_cache", False)
+
+def _default_directory() -> str:
+    """默认落在节点本地临时目录（跟随 TMPDIR），不写共享存储。"""
+    path = Path(tempfile.gettempdir()) / "ego-prepared-frames"
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def cache_settings(config, *, frames=None, frame_bytes=None):
+    enabled = config.get("prepared_frame_cache", True)
     if type(enabled) is not bool:
         raise BackendError("prepared_frame_cache 必须为布尔值")
     if not enabled:
         return None
     memory = config.get("prepared_frame_cache_memory_bytes", 256 << 20)
-    maximum = config.get("prepared_frame_cache_max_bytes", 8 << 30)
+    maximum = config.get("prepared_frame_cache_max_bytes")
+    if maximum is None:
+        if frames is not None and frame_bytes is not None:
+            required = frames * frame_bytes
+            if required > DEFAULT_MAX_BYTES:
+                return None
+            # 内存预算是缓存的最小可用上限；短视频也不能因为 required 小于
+            # memory 而触发“memory > max”校验。
+            maximum = max(required, memory)
+        else:
+            maximum = DEFAULT_MAX_BYTES
     if (type(memory) is not int or type(maximum) is not int
             or memory < 0 or maximum < 1 or memory > maximum):
         raise BackendError("预处理缓存须满足 0 <= memory_bytes <= max_bytes，max_bytes 必须为正整数")
     directory = config.get("prepared_frame_cache_dir")
-    if (not isinstance(directory, str) or not Path(directory).is_absolute()
-            or not Path(directory).is_dir()):
+    if directory is None:
+        directory = _default_directory()
+    elif (not isinstance(directory, str) or not Path(directory).is_absolute()
+          or not Path(directory).is_dir()):
         raise BackendError("prepared_frame_cache_dir 必须是已有节点本地目录的绝对路径")
     return {"directory": directory, "memory_bytes": memory, "max_bytes": maximum}
 

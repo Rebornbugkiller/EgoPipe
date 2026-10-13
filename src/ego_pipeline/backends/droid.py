@@ -110,10 +110,10 @@ class DroidBackend:
             decoder_threads = validate_decoder_threads(self.config.get("decoder_threads", 0))
         except ValueError as exc:
             raise BackendError(str(exc)) from exc
-        prepared_settings = cache_settings(self.config)
+        prepared_settings = None
         prepared_cache = None
         self.last_metrics = {
-            "prepared_frame_cache": prepared_settings is not None,
+            "prepared_frame_cache": None,
             "decoder_threads": decoder_threads,
             "decoder_thread_type": "AUTO" if decoder_threads else "default",
             "track_decode_work_s": 0.0, "track_prepare_work_s": 0.0,
@@ -146,6 +146,12 @@ class DroidBackend:
         resized, cropped, adjusted = resize_geometry(
             camera["height"], camera["width"], intrinsics, int(self.config.get("target_pixels", 384 * 512))
         )
+        # 缓存只存首遍缩放后的 uint8 帧加四项内参；按本次实际占用定容，避免默认上限
+        # 把本来能跑的长视频变成失败。
+        prepared_settings = cache_settings(
+            self.config, frames=len(times), frame_bytes=int(cropped[0]) * int(cropped[1]) * 3 + 16
+        )
+        metrics["prepared_frame_cache"] = prepared_settings is not None
 
         def stream(phase):
             if phase == "terminate" and prepared_cache is not None:
