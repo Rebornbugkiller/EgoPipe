@@ -206,6 +206,8 @@ _HTML = r"""<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:#111822;color:#e8eef5;font:15px/1.6 system-ui,sans-serif}
 main{max-width:1320px;margin:auto;padding:24px}h1{font-size:24px;margin:0 0 6px}p{margin:6px 0}
 .muted{color:#aebdcd}.warning{background:#553916;color:#fff1cf;border:1px solid #c39243;padding:12px;border-radius:8px;margin:12px 0}
+/* 等宽数字：时间码每秒变化，字宽不固定会让整行左右抖动。 */
+#time{font-variant-numeric:tabular-nums;font:13px/1.6 ui-monospace,monospace}
 .synthetic{background:#722a42;color:white;font-weight:700;font-size:18px;padding:14px;border-radius:8px;margin:12px 0}
 .layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(270px,1fr);gap:18px}.panel{background:#1b2735;padding:16px;border-radius:10px}
 .stage{position:relative;width:100%;background:#05080c}.stage video{display:block;width:100%;height:auto}.stage canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
@@ -272,15 +274,34 @@ function draw(){
     }
   }
   $('seek').value = String(video.currentTime);
-  $('time').textContent = `播放 ${video.currentTime.toFixed(3)} 秒 · 源 PTS ${time.toFixed(6)} 秒 · 标注帧 ${frame.frame_index} / PTS ${frame.timestamp_s.toFixed(6)} 秒`;
-  $('status').textContent = `相机：${frame.camera_valid ? '有效' : '无效'}\n左手：${statusText(frame.hand_valid[0],frame.hand_inferred[0])}\n右手：${statusText(frame.hand_valid[1],frame.hand_inferred[1])}\n轨迹段：${frame.segment_id}\n${stale ? '当前时刻无邻近采样标注，已隐藏叠加' : '回放采样偏差：'+(frame.timestamp_s-time).toFixed(3)+' 秒'}`;
+  // 文字不在每帧重绘的路径里：骨架需要 60fps 跟住视频，但时间码每秒变 60 次
+  // 既晃眼又让数字宽度来回跳。这里只更新文字，且按 5Hz 节流。
+  updateText(frame, time, stale);
 }
-function seekFrame(step){ if(!data || !data.frames.length) return; video.pause(); const i = Math.max(0,Math.min(data.frames.length-1,frameIndex+step)); video.currentTime = Math.max(0,data.frames[i].timestamp_s-data.video_start_s-offset()); draw(); }
+let lastTextAt = -Infinity, lastTextKey = '';
+function updateText(frame, time, stale, force){
+  if(!frame) return;
+  const now = Date.now();
+  if(!force && now - lastTextAt < 200) return;
+  const current = Number(video.currentTime.toFixed(2));
+  const annotation = Number(frame.timestamp_s.toFixed(2));
+  const drift = Number((frame.timestamp_s - time).toFixed(3));
+  // 数值用表格数字宽度对齐，避免每次更新整行抖动
+  const key = [current, frame.frame_index, annotation, drift, stale].join('|');
+  if(key === lastTextKey) return;
+  lastTextAt = now; lastTextKey = key;
+  $('time').textContent = `播放 ${current.toFixed(2)} 秒 · 源 PTS ${current.toFixed(2)} 秒 · 标注帧 ${frame.frame_index} · 标注 PTS ${annotation.toFixed(2)} 秒`;
+  $('status').textContent = `相机：${frame.camera_valid ? '有效' : '无效'}\n左手：${statusText(frame.hand_valid[0],frame.hand_inferred[0])}\n右手：${statusText(frame.hand_valid[1],frame.hand_inferred[1])}\n轨迹段：${frame.segment_id}\n${stale ? '当前时刻无邻近采样标注，已隐藏叠加' : '回放采样偏差：'+drift.toFixed(3)+' 秒'}`;
+}
+function seekFrame(step){ if(!data || !data.frames.length) return; video.pause(); const i = Math.max(0,Math.min(data.frames.length-1,frameIndex+step)); video.currentTime = Math.max(0,data.frames[i].timestamp_s-data.video_start_s-offset()); draw(); updateText(data.frames[i], sourceTime(), false, true); }
 $('play').addEventListener('click',()=> { if(video.paused) video.play().catch(error => {$('notice').textContent='播放失败：'+error.message;}); else video.pause(); });
 $('previous').addEventListener('click',()=>seekFrame(-1)); $('next').addEventListener('click',()=>seekFrame(1));
-$('seek').addEventListener('input',()=> { video.currentTime=Number($('seek').value); draw(); });
-$('offset').addEventListener('input',draw); $('show').addEventListener('change',draw);
+// 拖动、切换叠加、暂停这类用户直接操作要立刻反映到文字，不能被节流挡住。
+$('seek').addEventListener('input',()=> { video.currentTime=Number($('seek').value); draw(); updateText(currentFrame(), sourceTime(), false, true); });
+$('offset').addEventListener('input',()=> { draw(); updateText(currentFrame(), sourceTime(), false, true); });
+$('show').addEventListener('change',draw);
 $('language')?.addEventListener('change',draw);
+function currentFrame(){ return data ? data.frames[closest(sourceTime())] : null; }
 function clipBounds(){
   if(!data) return;
   $('seek').min=String(data.source_start_s-data.video_start_s);
@@ -288,8 +309,8 @@ function clipBounds(){
   video.currentTime=data.source_start_s-data.video_start_s;
 }
 video.addEventListener('loadedmetadata',()=> { clipBounds(); draw(); });
+for(const event of ['seeked','pause']) video.addEventListener(event,()=> { draw(); updateText(currentFrame(), sourceTime(), false, true); });
 video.addEventListener('timeupdate',()=> { if(data && data.clip && sourceTime() >= data.clip.end_s) video.pause(); });
-for(const event of ['timeupdate','seeked','pause']) video.addEventListener(event,draw);
 video.addEventListener('play',()=>{$('play').textContent='暂停';}); video.addEventListener('pause',()=>{$('play').textContent='播放';});
 video.addEventListener('error',()=>{$('notice').textContent='浏览器无法播放源视频。请检查 MP4 编码是否受支持，以及 source.mp4 符号链接是否可读取。';});
 function animate(){ if(!video.paused) draw(); requestAnimationFrame(animate); } requestAnimationFrame(animate);
