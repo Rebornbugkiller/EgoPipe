@@ -14,7 +14,7 @@
 | `orb_slam3` | 官方 `Examples/Stereo/stereo_euroc` 可执行文件 | 已校正且精确同步的针孔双目；IMU 分支明确报不支持；保留官方最大地图轨迹 |
 | `command` | 安全 argv 子进程＋JSON 文件协议 | 便于不同模型使用独立 Python 环境；超时杀进程组；校验路径、schema 和时间轴 |
 
-HaWoR、HaMeR、DPV-SLAM、VGGT-SLAM 和 Metric3D 仍是待实测的对照方案，不是本仓库已经集成的后端。需要先把对应上游输出转换成统一产物，再用 `command` 接入。单目相机产物保持 `relative`，不会把尺度强写成米；WiLoR 使用 `metric_estimated`，二者默认没有共同 `scale_id`，禁止直接融合到世界坐标。
+HaWoR 已完成一次研究性相机系对照，但仍不是本仓库已经集成的后端：它在官方 120 帧样例上能用 infiller 补齐缺口，却没有解决有效帧的手型抖动，且结果对焦距敏感。HaMeR、DPV-SLAM、VGGT-SLAM 和 Metric3D 仍是待实测的对照方案。需要先把对应上游输出转换成统一产物，再用 `command` 接入。单目相机产物保持 `relative`，不会把尺度强写成米；WiLoR 使用 `metric_estimated`，二者默认没有共同 `scale_id`，禁止直接融合到世界坐标。
 
 ## 环境和本地模型文件
 

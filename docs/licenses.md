@@ -22,7 +22,7 @@ WiLoR／HaWoR 的 CC-BY-NC-ND-4.0 中，NC 是非商业，ND 是禁止分享演�
 | 组件 | 官方公开信息 | 当前状态 |
 | --- | --- | --- |
 | [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) | 官方模型卡 Apache-2.0 | 原本用于动作标注，对应代码与配置已移除；重新接入前需登记不可变 revision |
-| [HaWoR](https://github.com/ThunderVVV/HaWoR/blob/main/license.txt) | 模型 CC-BY-NC-ND-4.0，另依赖 MANO | 待实测、待接入 |
+| [HaWoR](https://github.com/ThunderVVV/HaWoR/blob/main/license.txt) | 模型 CC-BY-NC-ND-4.0，另依赖 MANO | 已完成研究性相机系对照；未接入生产，权重和完整依赖仍按原许可管理 |
 | [HaMeR](https://github.com/geopavlakos/hamer/blob/main/LICENSE.md) | 仓库代码 MIT；MANO 单独许可 | 权重适用范围需按获取版本核验 |
 | [DPVO／DPV-SLAM](https://github.com/princeton-vl/DPVO/blob/main/LICENSE) | 仓库代码 MIT | 权重与实际版本单独登记 |
 | [VGGT-SLAM](https://github.com/MIT-SPARK/VGGT-SLAM/blob/main/LICENSE) | 仓库代码 BSD-2-Clause | VGGT 等基础模型权重另查，不能用 SLAM 仓库许可代替 |
