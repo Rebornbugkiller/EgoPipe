@@ -86,6 +86,7 @@ sample_sources.json
 !/docs/resident-model-services.md
 !/docs/review.md
 !/docs/streaming-execution.md
+!/docs/egosmith-comparison.md
 
 /scripts/*
 !/scripts/audit_localized_environment.py
