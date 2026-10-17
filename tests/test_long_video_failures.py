@@ -12,7 +12,6 @@ from ego_pipeline.contracts import Session, read_sessions
 from ego_pipeline.demo import generate_demo
 from ego_pipeline.operators import OperatorRunner
 from ego_pipeline.pipeline import run_pipeline
-from ego_pipeline.store import write_json
 
 
 def settings():

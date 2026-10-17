@@ -1,19 +1,10 @@
-import json
-import threading
-import time
 from collections import Counter
-from types import SimpleNamespace
 
-import pytest
-
-from ego_pipeline import long_video, streaming, task_identity
-from ego_pipeline.async_executor import StreamingExecutor
+from ego_pipeline import task_identity
 from ego_pipeline.config import load_config
 from ego_pipeline.contracts import read_sessions
 from ego_pipeline.demo import generate_demo
-from ego_pipeline.operators import OperatorRunner
 from ego_pipeline.pipeline import run_pipeline
-from ego_pipeline.store import write_json
 
 
 def settings(long_enabled=True):

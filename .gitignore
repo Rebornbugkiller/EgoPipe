@@ -50,7 +50,10 @@ docs/overnight-summary.md
 docs/overnight-benchmark.md
 configs/h20-research.yaml
 configs/wilor-h20-independent.json
-deploy/
+/deploy/*
+!/deploy/README.md
+!/deploy/run_release.sh
+!/deploy/start_ray.sh
 
 # Local environment and synchronization metadata.
 CLAUDE.md
@@ -68,6 +71,10 @@ secrets*.json
 *.local.json
 *.local.yaml
 .*-venv/
+.venv-broken-*/
+.cleanup-archive/
+releases/
+._*
 *.log
 sample_sources.json
 
@@ -107,6 +114,9 @@ sample_sources.json
 !/scripts/check_decoder_pixels.py
 !/scripts/check_storage.py
 !/scripts/compare_overnight_geometry.py
+!/scripts/compare_throughput_final_outputs.py
+!/scripts/feed_heartbeat.py
+!/scripts/gpu_feed_node.py
 !/scripts/analyze_hand_failures.py
 !/scripts/diagnose_node_local.py
 !/scripts/download_wilor_assets.py
@@ -114,6 +124,7 @@ sample_sources.json
 !/scripts/localize_node_assets.py
 !/scripts/overnight_benchmark.py
 !/scripts/package_sample.py
+!/scripts/package_release.py
 !/scripts/prepare_benchmark_samples.py
 !/scripts/prepare_node_asset_manifest.py
 !/scripts/prepare_node_local.py
@@ -128,6 +139,7 @@ sample_sources.json
 !/scripts/smoke_streaming_ray.py
 !/scripts/stage_feed_inputs.py
 !/scripts/summarize_gpu_feed.py
+!/scripts/summarize_throughput.py
 !/scripts/supervise_node_diagnose.py
 !/scripts/supervise_node_local.py
 
@@ -159,6 +171,9 @@ sample_sources.json
 !/tests/test_gpu_feed_integration.py
 !/tests/test_gpu_feed_node.py
 !/tests/test_gpu_feed_summary.py
+!/tests/test_final_output_comparison.py
+!/tests/test_feed_heartbeat.py
+!/tests/test_throughput_summary.py
 !/tests/test_hand_comparison.py
 !/tests/test_hand_diagnostics.py
 !/tests/test_hand_temporal.py
@@ -170,6 +185,7 @@ sample_sources.json
 !/tests/test_overnight_geometry_comparison.py
 !/tests/test_partition.py
 !/tests/test_pipeline.py
+!/tests/test_release_deployment.py
 !/tests/test_pipeline_decoder_limits.py
 !/tests/test_prepare_node_asset_manifest.py
 !/tests/test_prepare_node_local.py

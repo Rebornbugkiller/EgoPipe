@@ -146,6 +146,7 @@ def test_step_ignores_pairs_that_are_not_adjacent_frames():
 def test_report_names_the_gates_that_never_fired(tmp_path):
     # 验收要求“明确写出哪几道门是 0”，不能只列非零项让人以为其余都没发生。
     import analyze_hand_failures as attribution
+
     from ego_pipeline.geometry import save_hand_track
 
     n = 30
@@ -182,9 +183,11 @@ def test_report_names_the_gates_that_never_fired(tmp_path):
 
 def test_report_penalty_is_zero_when_nothing_is_filled(tmp_path):
     # 未补帧的分段数：inferred 切换不应额外增加分段，penalty 必须为 0。
-    import sys
     import json
+    import sys
+
     import analyze_hand_failures as attribution
+
     from ego_pipeline.geometry import save_hand_track
 
     n = 30

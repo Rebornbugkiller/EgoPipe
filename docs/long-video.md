@@ -24,7 +24,7 @@ python -m ego_pipeline run --manifest original-videos.jsonl --config long-video.
 python -m ego_pipeline report --run-dir /path/to/new-run --output /path/to/report
 ```
 
-`configs/h20-research.yaml` 是旧占位模板，不是实测生产配方。新模式首版只支持单目、本机多卡，不接跨机会话租约，不修改旧账本。不同镜头配置应在清单中作为独立源视频；每个源对应一个标定组。有已知标定时优先使用，否则原视频估计一次并供片段共享。
+现场配置可从 `configs/production-2gpu.json.template` 准备，再按已核验的模型与硬件调整；固定版本的启动方式见[部署说明](../deploy/README.md)。新模式首版只支持单目、本机多卡，不接跨机会话租约，不修改旧账本。不同镜头配置应在清单中作为独立源视频；每个源对应一个标定组。有已知标定时优先使用，否则原视频估计一次并供片段共享。
 
 ## 数据和坐标约定
 
@@ -70,7 +70,7 @@ python scripts/profile_wilor_gpu.py --request fixed-600-frame-request.json --con
 python scripts/benchmark_long_video.py prepare --base verified-config.json --manifest original-videos.jsonl --root /path/to/new-experiment --dry-run
 ```
 
-去掉 `--dry-run` 才写独立配方。可传 `--candidate` 指定候选配置，以及已有监督器的 `--driver-template`、`--service-template`；不提供候选时ABBA只是基线重复，不能宣布优化获胜。
+去掉 `--dry-run` 才写独立配方。可传 `--candidate` 指定候选配置，用 `--driver-template` 提供已有驱动命令模板；具体参数以该 release 中脚本的 `prepare --help` 为准。不提供候选时ABBA只是基线重复，不能宣布优化获胜。
 
 默认64物理核、balanced-numa、进程THP-off。`--phase-manifests` 可读取一个JSON对象，键为 `baseline/segment_sweep/execution_abba/long_run`，值为该阶段的清单路径；同阶段全部轮次使用同一清单。可以用较短原片诊断、30分钟以上原片长跑，不能跨阶段直接比较倍率。原片只需可读，支持EFS路径；prepare不预复制，运行中的本地缓存准备计入总耗时。
 

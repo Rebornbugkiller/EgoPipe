@@ -44,5 +44,6 @@ python3 -m venv .venv
 - [流式执行](docs/streaming-execution.md)
 - [长视频虚拟切片与实验](docs/long-video.md)
 - [本地标注回放](docs/review.md)
+- [固定版本部署与启动](deploy/README.md)
 
 GPU 部署需要在目标机器上准备模型权重、第三方依赖和输入数据。机器名、GPU 编号、数据根目录和密钥都应通过现场配置或环境变量传入，不要写死在代码或提交到仓库。
