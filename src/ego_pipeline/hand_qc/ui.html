@@ -22,15 +22,18 @@
       cursor: crosshair;
     }
     :root {
-      color-scheme: dark;
+      color-scheme: light;
       font: 15px system-ui;
-      background: #10151d;
-      color: #e6edf3;
+      background: #f5f7f8;
+      color: #18282e;
     }
     body {
       margin: 20px auto;
       max-width: 1440px;
       padding: 0 16px;
+    }
+    a {
+      color: #087f72;
     }
     h1 {
       font-size: 24px;
@@ -41,8 +44,8 @@
     textarea {
       font: inherit;
       padding: 8px;
-      background: #202b3a;
-      border: 1px solid #44536a;
+      background: #fff;
+      border: 1px solid #cedbdc;
       border-radius: 5px;
       color: inherit;
     }
@@ -50,7 +53,7 @@
       cursor: pointer;
     }
     button:hover {
-      background: #344962;
+      background: #e7f4f0;
     }
     label {
       display: inline-flex;
@@ -64,7 +67,8 @@
       gap: 20px;
     }
     .panel {
-      background: #18212c;
+      background: #fff;
+      border: 1px solid #e5eaed;
       padding: 14px;
       border-radius: 10px;
       margin: 12px 0;
@@ -99,7 +103,7 @@
       margin-bottom: 6px;
     }
     #notice {
-      color: #ffcf83;
+      color: #97600f;
       white-space: pre-wrap;
     }
     #details {
@@ -110,7 +114,7 @@
     #chart {
       width: 100%;
       height: 100px;
-      background: #10151d;
+      background: #eff4f4;
     }
     textarea {
       display: block;
@@ -118,7 +122,7 @@
       min-height: 50px;
     }
     small {
-      color: #a9b9cb;
+      color: #64767d;
     }
     .row {
       display: flex;
@@ -132,7 +136,7 @@
       width: 90px;
     }
     .selected {
-      outline: 2px solid #65b9ff;
+      outline: 2px solid #087f72;
     }
     @media (max-width: 850px) {
       main {
@@ -327,7 +331,7 @@
     const text = (id, value) => {
       $(id).textContent = value;
     };
-    const QC_BASE = "__QC_BASE__";
+    const QC_BASE = "/hand-qc";
     window.addEventListener("message", (event) => {
       if (
         event.origin === location.origin &&

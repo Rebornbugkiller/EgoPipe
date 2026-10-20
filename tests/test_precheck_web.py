@@ -214,7 +214,7 @@ def test_hand_qc_mounted_same_origin_and_separate_reviews(batch, tmp_path):
     status, headers, page = request(server, "/hand-qc/")
     assert status == 200
     assert b'const QC_BASE = "/hand-qc"' in page
-    assert b'__QC_BASE__' not in page and b'8767' not in page
+    assert b'color-scheme: light' in page
     assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
     assert "'nonce-" in headers["Content-Security-Policy"]
     assert request(server, "/hand-qc")[0] == 302
@@ -258,9 +258,7 @@ def test_unified_cli_accepts_existing_hand_qc_directory():
 
 
 def test_hand_qc_command_uses_unified_shell_without_precheck(tmp_path):
-    from ego_pipeline.hand_qc.web import make_server
-
-    with make_server(tmp_path / "hands", port=0) as server:
+    with ReviewServer(None, hand_qc_root=tmp_path / "hands", port=0) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -280,10 +278,8 @@ def test_hand_qc_command_uses_unified_shell_without_precheck(tmp_path):
 
 
 def test_both_commands_share_shell_and_existing_precheck(batch):
-    from ego_pipeline.hand_qc.web import make_server
-
     original, root, _ = batch
-    with make_server(root / "hands", precheck_root=root, port=0) as server:
+    with ReviewServer(root, hand_qc_root=root / "hands", port=0) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

@@ -178,7 +178,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.store = ReviewStore(root)
         from ..hand_qc.web import make_handler
 
-        self.hand_qc_handler = make_handler(hand_qc_root or Path(root) / "hand-qc", prefix="/hand-qc")
+        self.hand_qc_handler = make_handler(hand_qc_root or Path(root) / "hand-qc")
         self.csrf = secrets.token_urlsafe(32)
         super().__init__((host, port), ReviewHandler)
 

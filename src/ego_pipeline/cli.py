@@ -149,9 +149,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 1 if result["statuses"].get("failed") or result["statuses"].get("partial") else 0
         elif args.command == "hand-qc-web":
-            from .hand_qc.web import serve as serve_hand_qc
+            from .precheck.web import serve
 
-            serve_hand_qc(args.run_dir, args.host, args.port, args.precheck_dir)
+            serve(args.precheck_dir, args.host, args.port, args.run_dir)
         elif args.command == "hand-qc-evaluate":
             from .hand_qc.evaluation import evaluate as evaluate_hand_qc
 

@@ -18,8 +18,8 @@ from ego_pipeline.hand_qc.metrics import coordinate_frames, events_from_frames
 from ego_pipeline.hand_qc.service import frame_window, open_run, run
 from ego_pipeline.hand_qc.settings import validate
 from ego_pipeline.hand_qc.vision import flow_compare
-from ego_pipeline.hand_qc.web import make_server
 from ego_pipeline.hand_temporal import PARENTS
+from ego_pipeline.precheck.web import ReviewServer
 
 
 def track(times):
@@ -251,7 +251,7 @@ def test_reviews_persist_conflicts_excluded_and_split_leakage_rejected(tmp_path)
 def test_web_range_exact_still_and_review_persistence(tmp_path):
     manifest, _, _ = dataset(tmp_path / "in")
     result = run(manifest, tmp_path / "out")
-    server = make_server(tmp_path / "out", port=0)
+    server = ReviewServer(None, hand_qc_root=tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}/hand-qc"
@@ -424,7 +424,7 @@ def test_workbench_serial_execution_and_interrupted_recovery(tmp_path, monkeypat
 def test_workbench_http_task_and_batch_isolation(tmp_path):
     manifest, _, _ = dataset(tmp_path / "input")
     original = run(manifest, tmp_path / "out")
-    server = make_server(tmp_path / "out", port=0)
+    server = ReviewServer(None, hand_qc_root=tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}/hand-qc"
@@ -478,7 +478,7 @@ def test_workbench_http_task_and_batch_isolation(tmp_path):
 
 
 def test_workbench_empty_http_and_invalid_input(tmp_path):
-    server = make_server(tmp_path / "out", port=0)
+    server = ReviewServer(None, hand_qc_root=tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}/hand-qc"

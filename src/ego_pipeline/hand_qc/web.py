@@ -19,34 +19,8 @@ from .workbench import BusyError, Workbench
 
 UI = Path(__file__).with_name("ui.html")
 
-# 手部质检模块始终使用统一工作台的浅色配色。
-WORKSPACE_STYLE = """
-:root {color-scheme:light;background:#f5f7f8;color:#18282e;}
-body {background:#f5f7f8;color:#18282e;}
-a {color:#087f72;}
-.panel,.stat {background:#fff;border:1px solid #e5eaed;}
-.muted,small,.hint,.stat span,.evalstats span,footer,.eyebrow {color:#64767d;}
-button,select,input,textarea,.field input,.field select,.field textarea {
-  background:#fff;color:#18282e;border-color:#cedbdc;
-}
-button:hover {background:#e7f4f0;}
-.field,summary,th {color:#52666c;}
-.primary {background:#087f72;color:#fff;}
-.primary:hover {background:#06685e;}
-.secondary {background:#fff;color:#087f72;border-color:#b9d7d1;}
-.badge {background:#edf5f3;border-color:#d6e6e1;color:#52666c;}
-.badge.ok {color:#087f72;}.badge.warn,.notice,#notice {color:#97600f;}
-.badge.bad {color:#b44246;}
-nav,.job,th,td {border-color:#e5eaed;}
-#chart {background:#eff4f4;}
-.selected {outline-color:#087f72;}
-progress {accent-color:#087f72;}
-"""
 
-
-def make_handler(root, prefix=""):
-    if prefix not in ("", "/hand-qc"):
-        raise ValueError("无效质检挂载路径")
+def make_handler(root):
     workbench = Workbench(root)
     token = secrets.token_urlsafe(32)
     verified = set()
@@ -101,13 +75,12 @@ def make_handler(root, prefix=""):
                 self.send(403, {"error": "仅允许本机访问"})
                 return
             try:
-                url = urlsplit(self.path[len(prefix):])
+                url = urlsplit(self.path[len("/hand-qc"):])
                 query = parse_qs(url.query)
                 sid = query.get("id", [""])[0]
                 if url.path in ("/", "/review"):
                     page = UI if url.path == "/review" else UI.with_name("workbench.html")
-                    content = page.read_text().replace("__QC_BASE__", prefix)
-                    content = content.replace("</style>", WORKSPACE_STYLE + "</style>", 1)
+                    content = page.read_text()
                     nonce = secrets.token_urlsafe(20)
                     content = content.replace("<script>", f'<script nonce="{nonce}">')
                     self.send(200, content, "text/html; charset=utf-8", headers={
@@ -168,7 +141,7 @@ def make_handler(root, prefix=""):
                 self.send(403, {"error": "复核请求来源无效"})
                 return
             try:
-                url = urlsplit(self.path[len(prefix):])
+                url = urlsplit(self.path[len("/hand-qc"):])
                 if url.path not in ("/api/review", "/api/jobs") or self.headers.get("Content-Type") != "application/json":
                     raise ValueError("仅接受 JSON 任务或复核记录")
                 length = int(self.headers.get("Content-Length", "0"))
@@ -253,19 +226,3 @@ def make_handler(root, prefix=""):
             raise ValueError("无法按 PTS 解码指定帧")
 
     return Handler
-
-
-def make_server(root, host="127.0.0.1", port=8766, precheck_root=None):
-    """兼容旧命令，始终启动同一个完整工作台。"""
-    from ..precheck.web import ReviewServer
-
-    return ReviewServer(precheck_root, host, port, hand_qc_root=root)
-
-
-def serve(root, host="127.0.0.1", port=8766, precheck_root=None):
-    with make_server(root, host, port, precheck_root) as server:
-        print(f"质检工作台：http://{host}:{server.server_port}/#hand-qc", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
