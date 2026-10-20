@@ -4,7 +4,7 @@ import io
 import json
 import re
 import secrets
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,8 +19,8 @@ from .workbench import BusyError, Workbench
 
 UI = Path(__file__).with_name("ui.html")
 
-# 挂载到视频预检工作台时使用同一套浅色配色；独立入口保留兼容。
-INTEGRATED_STYLE = """
+# 手部质检模块始终使用统一工作台的浅色配色。
+WORKSPACE_STYLE = """
 :root {color-scheme:light;background:#f5f7f8;color:#18282e;}
 body {background:#f5f7f8;color:#18282e;}
 a {color:#087f72;}
@@ -107,8 +107,7 @@ def make_handler(root, prefix=""):
                 if url.path in ("/", "/review"):
                     page = UI if url.path == "/review" else UI.with_name("workbench.html")
                     content = page.read_text().replace("__QC_BASE__", prefix)
-                    if prefix:
-                        content = content.replace("</style>", INTEGRATED_STYLE + "</style>", 1)
+                    content = content.replace("</style>", WORKSPACE_STYLE + "</style>", 1)
                     nonce = secrets.token_urlsafe(20)
                     content = content.replace("<script>", f'<script nonce="{nonce}">')
                     self.send(200, content, "text/html; charset=utf-8", headers={
@@ -256,18 +255,17 @@ def make_handler(root, prefix=""):
     return Handler
 
 
-def make_server(root, host="127.0.0.1", port=8767):
-    if host not in ("127.0.0.1", "localhost"):
-        raise ValueError("复核服务只监听本机")
-    return ThreadingHTTPServer((host, port), make_handler(root))
+def make_server(root, host="127.0.0.1", port=8766, precheck_root=None):
+    """兼容旧命令，始终启动同一个完整工作台。"""
+    from ..precheck.web import ReviewServer
+
+    return ReviewServer(precheck_root, host, port, hand_qc_root=root)
 
 
-def serve(root, host="127.0.0.1", port=8767):
-    server = make_server(root, host, port)
-    print(f"手部质检工作台：http://{host}:{server.server_port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+def serve(root, host="127.0.0.1", port=8766, precheck_root=None):
+    with make_server(root, host, port, precheck_root) as server:
+        print(f"质检工作台：http://{host}:{server.server_port}/#hand-qc", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass

@@ -24,10 +24,11 @@ def _parser() -> argparse.ArgumentParser:
     hand_qc.add_argument("--manifest", required=True, help="含 id、video_path、hands_path 的 JSONL")
     hand_qc.add_argument("--config", help="手部质检 JSON/YAML 配置")
     hand_qc.add_argument("--output", required=True)
-    hand_qc_web = sub.add_parser("hand-qc-web", help="打开手部质检工作台：提交任务、复核与评估")
+    hand_qc_web = sub.add_parser("hand-qc-web", help="打开统一质检工作台（兼容手部质检入口）")
     hand_qc_web.add_argument("--run-dir", required=True)
     hand_qc_web.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
-    hand_qc_web.add_argument("--port", type=int, default=8767)
+    hand_qc_web.add_argument("--port", type=int, default=8766)
+    hand_qc_web.add_argument("--precheck-dir", help="同时加载已有原始视频预检结果")
     hand_qc_eval = sub.add_parser("hand-qc-evaluate", help="用人工复核区间评估问题检出效果")
     hand_qc_eval.add_argument("--run-dir", required=True)
     hand_qc_eval.add_argument("--labels", help="外部复核 JSONL；省略时使用页面保存的复核")
@@ -150,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "hand-qc-web":
             from .hand_qc.web import serve as serve_hand_qc
 
-            serve_hand_qc(args.run_dir, args.host, args.port)
+            serve_hand_qc(args.run_dir, args.host, args.port, args.precheck_dir)
         elif args.command == "hand-qc-evaluate":
             from .hand_qc.evaluation import evaluate as evaluate_hand_qc
 

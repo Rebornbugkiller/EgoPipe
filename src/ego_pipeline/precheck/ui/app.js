@@ -229,10 +229,10 @@ function renderOverview() {
   $("rule-version").textContent = `规则 · ${b.rules_revision}`;
   $("mode-badge").textContent =
     b.mode === "report" ? "仅报告模式" : "准入清单模式";
-  $("mode-note").textContent =
+  $("mode-note").textContent = b.notice || (
     b.mode === "report"
       ? "通过仅表示候选；人工结论会保存，本批次不会自动送标。"
-      : "通过清单可供调度器核验；其他状态均暂缓送标。";
+      : "通过清单可供调度器核验；其他状态均暂缓送标。");
   for (const value of ["all", ...Object.keys(labels)]) {
     const count =
       value === "all"
@@ -331,6 +331,7 @@ async function refresh() {
   try {
     const batch = await api("/api/batch");
     state.batch = batch;
+    if (batch.snapshot === null && !location.hash) location.hash = "hand-qc";
     renderOverview();
     renderList();
     const rows = filtered(),
@@ -851,6 +852,10 @@ $("export").addEventListener("click", () => {
 });
 $("help").addEventListener("click", () => $("help-dialog").showModal());
 $("close-help").addEventListener("click", () => $("help-dialog").close());
+const initialQuery = new URLSearchParams(location.search);
+if (!location.hash && (initialQuery.has("run") || initialQuery.has("qc_view"))) {
+  location.hash = "hand-qc";
+}
 refresh();
 
 function showModule() {
@@ -873,7 +878,12 @@ function showModule() {
     document
       .querySelectorAll("#precheck-view video")
       .forEach((video) => video.pause());
-    if (!frame.getAttribute("src")) frame.src = "/hand-qc/";
+    if (!frame.getAttribute("src")) {
+      const target = new URL(initialQuery.get("qc_view") === "review" ? "/hand-qc/review" : "/hand-qc/", location.origin);
+      if (initialQuery.has("run")) target.searchParams.set("run", initialQuery.get("run"));
+      if (initialQuery.get("qc_tab") === "evaluation") target.hash = "evaluation";
+      frame.src = target.pathname + target.search + target.hash;
+    }
   } else if (frame.contentWindow) {
     frame.contentWindow.postMessage({ type: "qc-pause" }, location.origin);
   }

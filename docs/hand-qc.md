@@ -7,7 +7,7 @@
 ```bash
 pip install -e '.[hand-qc]'
 ego-pipeline hand-qc --manifest inputs.jsonl --config configs/hand-qc.yaml --output artifacts/hand-qc
-ego-pipeline hand-qc-web --run-dir artifacts/hand-qc --port 8767
+ego-pipeline hand-qc-web --run-dir artifacts/hand-qc --port 8766
 ego-pipeline hand-qc-evaluate --run-dir artifacts/hand-qc --output artifacts/hand-qc-evaluation.json
 ```
 
@@ -38,13 +38,15 @@ ego-pipeline precheck-web --run-dir artifacts/precheck --hand-qc-dir artifacts/h
 
 打开 `http://127.0.0.1:8766/#hand-qc`。所有手部检查、复核、视频和评估接口通过同一服务的 `/hand-qc/` 路由提供；无需启动 8767。Mac 与 A800 共用这套代码，远端需要另行发布同一版本。已有批次通过 `--hand-qc-dir` 挂载，默认使用预检目录下的 `hand-qc`。
 
-独立入口保留兼容，未使用视频预检时也可以单独启动：
+旧命令保留兼容，但启动的也是同一套完整工作台，不再提供另一套独立页面。只有手部质检结果时可运行：
 
 ```bash
-ego-pipeline hand-qc-web --run-dir artifacts/hand-qc --port 8767
+ego-pipeline hand-qc-web --run-dir artifacts/hand-qc --port 8766
 ```
 
-打开 `http://127.0.0.1:8767/`：
+打开 `http://127.0.0.1:8766/#hand-qc`。需要同时加载视频预检时，加 `--precheck-dir /data/precheck`；没有预检结果时显示明确空状态，不生成演示数据。两个命令都默认使用 8766，启动一个即可。
+
+操作方式：
 
 1. **新建质检**：填写单条视频、`hands.npz`、可选内参，或者填写已有 JSONL 清单路径。路径指运行服务的机器；单条输入的相对路径按服务启动目录解析，清单内部相对路径按清单目录解析。虚拟片段和断点通过清单提供。
 2. **检测设置**：默认沿用最近批次配置，可改图像检查上限。指定自定义配置文件时优先使用该文件全部设置。

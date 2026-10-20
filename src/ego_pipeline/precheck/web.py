@@ -42,7 +42,7 @@ def media_state(report):
 
 class ReviewStore:
     def __init__(self, root):
-        self.root = Path(root).resolve()
+        self.root = Path(root).resolve() if root is not None else None
         self.lock = threading.RLock()
         self.snapshot = None
         self.reports = {}
@@ -52,6 +52,8 @@ class ReviewStore:
 
     def refresh(self):
         with self.lock:
+            if self.root is None:
+                return
             latest = json.loads((self.root / "latest.json").read_text())
             if self.snapshot is not None and latest.get("snapshot") == str(self.snapshot):
                 return
@@ -62,6 +64,8 @@ class ReviewStore:
 
     def check_snapshot(self, expected):
         self.refresh()
+        if self.snapshot is None:
+            raise WebError(409, "尚未加载原始视频预检批次，请先运行 precheck 并指定其输出目录")
         if expected and expected != self.snapshot.name:
             raise WebError(409, "批次已更新，请刷新列表后继续")
 
@@ -75,6 +79,10 @@ class ReviewStore:
     def batch(self):
         with self.lock:
             self.refresh()
+            if self.root is None:
+                return {"snapshot": None, "name": "未加载原始视频预检", "mode": "report",
+                        "rules_revision": "未配置", "calibrated": False, "summary": {}, "rows": [],
+                        "notice": "当前已启用手部标注质检。加载原始视频预检结果请使用 --precheck-dir。"}
             rows = []
             for sid, r in self.reports.items():
                 a = r["analysis"]
@@ -153,6 +161,7 @@ class ReviewStore:
             raise WebError(400, "复核人最长 100 字，理由最长 4000 字")
         incoming = {key: body[key].strip() for key in fields}
         with self.lock:
+            self.check_snapshot(body["snapshot"])
             result = import_review_records(self.root, [incoming], expected_snapshot=body["snapshot"])
             self.refresh()
             return {"saved": True, "snapshot": self.snapshot.name, "summary": result}
@@ -164,6 +173,8 @@ class ReviewServer(ThreadingHTTPServer):
     def __init__(self, root, host="127.0.0.1", port=8766, hand_qc_root=None):
         if host not in {"127.0.0.1", "localhost"}:
             raise ValueError("质检工作台仅绑定本机；远程访问请使用 SSH 端口转发")
+        if root is None and hand_qc_root is None:
+            raise ValueError("请指定预检或手部质检结果目录")
         self.store = ReviewStore(root)
         from ..hand_qc.web import make_handler
 
@@ -223,6 +234,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
             handler = self.server.hand_qc_handler.__new__(self.server.hand_qc_handler)
             handler.__dict__.update(self.__dict__)
             getattr(handler, "do_" + self.command)()
+            return
+        if url.path == "/review":
+            query = (url.query + "&") if url.query else ""
+            self.send_headers(302, "text/plain", 0, {"Location": "/?" + query + "qc_view=review#hand-qc"})
             return
         parts = unquote(url.path).strip("/").split("/")
         expected = parse_qs(url.query).get("snapshot", [None])[0]

@@ -117,6 +117,8 @@ python -m ego_pipeline precheck-web --run-dir /data/precheck --port 8766
 ego-pipeline precheck-web --run-dir /data/precheck --hand-qc-dir /data/hand-qc --port 8766
 ```
 
+`hand-qc-web` 兼容命令也启动这个完整工作台，默认端口统一为 8766；只需运行一个服务。只有手部质检数据时，原视频预检模块显示未加载结果。
+
 Mac 与 A800 使用相同的 Python 服务、前端文件和路由，不按操作系统维护两套页面。差异只应在安装依赖、服务启动路径、数据目录和模型路径；远端必须实际同步发布并重启服务才会获得新功能，本地修改不会自动部署。远程访问仍使用下方 SSH 转发方式。手部标注质检使用流程见 [hand-qc.md](hand-qc.md#网页工作台)。
 
 - **按用途筛选**：手部标注和动作描述各自显示通过、排除、待人工复核、检查失败；支持名称、来源和原因搜索、排序、分页。

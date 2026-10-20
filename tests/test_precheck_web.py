@@ -255,3 +255,41 @@ def test_hand_qc_mounted_same_origin_and_separate_reviews(batch, tmp_path):
 def test_unified_cli_accepts_existing_hand_qc_directory():
     args = _parser().parse_args(["precheck-web", "--run-dir", "/data/precheck", "--hand-qc-dir", "/data/hand-qc"])
     assert args.hand_qc_dir == "/data/hand-qc"
+
+
+def test_hand_qc_command_uses_unified_shell_without_precheck(tmp_path):
+    from ego_pipeline.hand_qc.web import make_server
+
+    with make_server(tmp_path / "hands", port=0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _, page = request(server, "/")
+            assert status == 200 and b'nav-hand-qc' in page and b'precheck-view' in page
+            assert data(server, "/api/batch")["snapshot"] is None
+            assert data(server, "/api/batch")["rows"] == []
+            assert data(server, "/hand-qc/api/workbench")["batches"] == []
+            assert request(server, "/api/report/missing")[0] == 409
+            status, headers, _ = request(server, "/review?run=example")
+            assert status == 302 and headers["Location"] == "/?run=example&qc_view=review#hand-qc"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    args = _parser().parse_args(["hand-qc-web", "--run-dir", "/data/hands"])
+    assert args.port == 8766 and args.precheck_dir is None
+
+
+def test_both_commands_share_shell_and_existing_precheck(batch):
+    from ego_pipeline.hand_qc.web import make_server
+
+    original, root, _ = batch
+    with make_server(root / "hands", precheck_root=root, port=0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert request(server, "/")[2] == request(original, "/")[2]
+            assert data(server, "/api/batch")["snapshot"] == data(original, "/api/batch")["snapshot"]
+            assert len(data(server, "/api/batch")["rows"]) == 3
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

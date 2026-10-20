@@ -38,7 +38,7 @@ python3 -m venv .venv
 - [模型适配器契约](docs/backend-contract.md)
 - [57D 与坐标约定](docs/geometry.md)
 - [手部时序处理](docs/hand-temporal.md)
-- [Handpose 标注自动质检与人工复核](docs/hand-qc.md)：`hand-qc` 检查已有标注，统一的 `precheck-web` 工作台内提供“手部标注质检”（任务、进度、复核与评估），`hand-qc-web` 保留独立入口；`hand-qc-evaluate` 支持命令行评估。
+- [Handpose 标注自动质检与人工复核](docs/hand-qc.md)：`hand-qc` 检查已有标注，统一的 `precheck-web` 工作台内提供“手部标注质检”（任务、进度、复核与评估），`hand-qc-web` 作为兼容命令也打开同一工作台；`hand-qc-evaluate` 支持命令行评估。
 - [模型与依赖许可](docs/licenses.md)
 - [模型接入](docs/models.md)
 - [常驻模型服务](docs/resident-model-services.md)

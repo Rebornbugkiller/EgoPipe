@@ -254,7 +254,7 @@ def test_web_range_exact_still_and_review_persistence(tmp_path):
     server = make_server(tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
+    base = f"http://127.0.0.1:{server.server_port}/hand-qc"
     try:
         with urllib.request.urlopen(base + "/api/batch") as response:
             batch = json.load(response)
@@ -427,7 +427,7 @@ def test_workbench_http_task_and_batch_isolation(tmp_path):
     server = make_server(tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
+    base = f"http://127.0.0.1:{server.server_port}/hand-qc"
 
     def get(path):
         with urllib.request.urlopen(base + path) as response:
@@ -481,7 +481,7 @@ def test_workbench_empty_http_and_invalid_input(tmp_path):
     server = make_server(tmp_path / "out", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
+    base = f"http://127.0.0.1:{server.server_port}/hand-qc"
     try:
         with urllib.request.urlopen(base + "/api/workbench") as response:
             data = json.load(response)
