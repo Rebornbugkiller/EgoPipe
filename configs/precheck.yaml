@@ -1,0 +1,21 @@
+# 原始视频预检独立配置；不要传给 run 命令。
+# 先用 report 校准。只有明确设置 enforce 才会发布 accepted.*.jsonl。
+mode: report
+analysis:
+  sample_interval_s: 10
+  burst_interval_s: 60
+  burst_seconds: 2
+  burst_fps: 5
+  max_side: 640
+  max_samples: 10000
+  max_evidence: 24
+  timeout_s: 3600
+  # 自行准备本地 MediaPipe HandLandmarker 模型和完整 SHA-256；程序不下载模型。
+  model_path: null
+  model_sha256: null
+rules:
+  revision: uncalibrated
+  calibrated: false
+  common: {}
+  handpose: {}
+  caption: {}

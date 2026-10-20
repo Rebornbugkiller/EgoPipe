@@ -1,0 +1,257 @@
+"""通过真实 HTTP 与预检快照验证播放、复核和准入边界。"""
+
+import http.client
+import json
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+from test_precheck import jsonl, settings, video
+
+from ego_pipeline.cli import _parser
+from ego_pipeline.precheck import service
+from ego_pipeline.precheck.web import ReviewServer
+
+
+@contextmanager
+def running(root):
+    with ReviewServer(root, port=0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def request(server, path, method="GET", body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        conn.close()
+
+
+def data(server, path):
+    status, _, payload = request(server, path)
+    assert status == 200, payload
+    return json.loads(payload)
+
+
+@pytest.fixture
+def batch(tmp_path):
+    source = video(tmp_path / "input" / "valid.mp4", frames=10)
+    broken = source.with_name("broken.mp4")
+    broken.write_bytes(b"not a valid mp4")
+    manifest = jsonl(
+        tmp_path / "inputs.jsonl",
+        [
+            {
+                "source_id": "good",
+                "video_path": str(source),
+                "provenance": {"title": "<script>不执行</script>"},
+            },
+            {"source_id": "broken", "video_path": str(broken)},
+            {"source_id": "missing", "video_path": str(source.with_name("missing.mp4"))},
+        ],
+    )
+    root = tmp_path / "output"
+    service.run_precheck(manifest=manifest, output=root, config=settings())
+    with running(root) as server:
+        yield server, root, source
+
+
+def review_payload(server, sid="good", **changes):
+    batch = data(server, "/api/batch")
+    report = data(server, f"/api/report/{sid}")["report"]
+    payload = {
+        "snapshot": batch["snapshot"],
+        "report_id": report["report_id"],
+        "source_sha256": report["source"]["sha256"],
+        "rules_revision": report["rules_revision"],
+        "route": "caption",
+        "decision": "pass",
+        "reviewer": "测试复核人",
+        "evidence": "已检查工程测试画面，保存流程验证",
+        **changes,
+    }
+    return payload, {"Content-Type": "application/json", "X-Precheck-CSRF": batch["csrf_token"]}
+
+
+def post(server, payload, headers):
+    return request(server, "/api/review", "POST", json.dumps(payload), headers)
+
+
+def test_workspace_reads_real_reports_and_null_metrics(batch):
+    server, _, _ = batch
+    listing = data(server, "/api/batch")
+    assert listing["mode"] == "report"
+    assert {r["routes"]["caption"]["decision"] for r in listing["rows"]} == {"review", "exclude", "error"}
+    detail = data(server, "/api/report/good")
+    assert detail["report"]["analysis"]["metrics"].get("hand_blur_ratio") is None
+    assert detail["can_pass"] == {"handpose": False, "caption": True}
+    assert not data(server, "/api/report/missing")["can_review"]
+    assert not data(server, "/api/report/broken")["can_pass"]["caption"]
+    for path in ("/", "/app.js", "/styles.css"):
+        status, headers, content = request(server, path)
+        assert status == 200 and content
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    assert request(server, "/evidence/good/0")[0] == 200
+
+
+def test_video_stream_supports_seek_and_head(batch):
+    server, _, source = batch
+    original = source.read_bytes()
+    status, headers, content = request(server, "/media/good", headers={"Range": "bytes=10-29"})
+    assert status == 206 and content == original[10:30]
+    assert headers["Content-Range"] == f"bytes 10-29/{len(original)}"
+    assert request(server, "/media/good", headers={"Range": "bytes=-7"})[2] == original[-7:]
+    status, headers, content = request(server, "/media/good", "HEAD")
+    assert status == 200 and not content and int(headers["Content-Length"]) == len(original)
+    for value in ("bytes=999999-", "bytes=10-2", "bytes=1-2,3-4", "bytes=-0"):
+        assert request(server, "/media/good", headers={"Range": value})[0] == 416
+    assert request(server, "/media/missing")[0] == 409
+
+
+def test_saved_review_creates_snapshot_history_and_keeps_report_mode_closed(batch):
+    server, root, _ = batch
+    payload, headers = review_payload(server)
+    assert post(server, payload, headers)[0] == 200
+    detail = data(server, "/api/report/good")
+    assert detail["snapshot"] != payload["snapshot"]
+    assert detail["report"]["routes"]["caption"]["decision"] == "pass"
+    assert detail["report"]["routes"]["handpose"]["decision"] == "review"
+    assert detail["machine_routes"]["caption"]["decision"] == "review"
+    assert detail["history"][0]["reviewer"] == "测试复核人"
+    assert not request(server, "/api/export/accepted.caption.jsonl")[2]
+    assert len(request(server, "/api/export/candidates.caption.jsonl")[2].splitlines()) == 1
+    assert len(service.reviews_history(root)) == 1
+    assert post(server, payload, headers)[0] == 409  # Double-click / stale tab cannot submit twice.
+    for path in ("/api/report/good", "/media/good", "/api/export/summary.csv"):
+        assert request(server, f"{path}?snapshot={payload['snapshot']}")[0] == 409
+    payload, headers = review_payload(server, decision="exclude", evidence="复查后记录排除")
+    assert post(server, payload, headers)[0] == 200
+    assert data(server, "/api/report/good")["report"]["routes"]["caption"]["decision"] == "exclude"
+    assert len(service.reviews_history(root)) == 2
+
+
+def test_review_rejects_invalid_or_forged_inputs_without_writing(batch):
+    server, root, _ = batch
+    for sid, changes in [
+        ("good", {"evidence": " "}),
+        ("good", {"route": "handpose"}),
+        ("good", {"source_sha256": "0" * 64}),
+        ("good", {"rules_revision": "old"}),
+        ("broken", {}),
+        ("missing", {}),
+        ("good", {"decision": "review"}),
+    ]:
+        payload, headers = review_payload(server, sid, **changes)
+        assert post(server, payload, headers)[0] == 400
+    assert service.reviews_history(root) == []
+
+
+def test_changed_source_is_rehashed_even_when_size_matches(batch):
+    server, root, source = batch
+    payload, headers = review_payload(server)
+    original = source.read_bytes()
+    source.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert post(server, payload, headers)[0] == 400
+    assert service.reviews_history(root) == []
+    source.write_bytes(b"changed-size")
+    assert data(server, "/api/report/good")["media_state"] == "changed"
+    assert request(server, "/media/good")[0] == 409
+
+
+def test_only_known_files_and_same_origin_review_are_allowed(batch, tmp_path):
+    server, root, _ = batch
+    payload, headers = review_payload(server)
+    assert post(server, payload, {"Content-Type": "application/json"})[0] == 403
+    assert post(server, payload, {**headers, "Origin": "http://untrusted.example"})[0] == 403
+    assert request(server, "/api/batch", headers={"Host": "untrusted.example"})[0] == 403
+    for path in (
+        "/media/unknown",
+        "/api/export/reviews.json",
+        "/../pyproject.toml",
+        "/%2e%2e/pyproject.toml",
+    ):
+        assert request(server, path)[0] == 404
+    detail = data(server, "/api/report/good")
+    evidence = Path(detail["report"]["analysis_dir"]) / detail["report"]["analysis"]["evidence"][0]["path"]
+    outside = tmp_path / "private.jpg"
+    outside.write_bytes(b"private content")
+    evidence.unlink()
+    evidence.symlink_to(outside)
+    assert request(server, "/evidence/good/0")[0] == 403
+    assert not service.reviews_history(root)
+
+
+def test_cli_and_loopback_binding(batch):
+    _, root, _ = batch
+    args = _parser().parse_args(["precheck-web", "--run-dir", str(root), "--port", "8767"])
+    assert args.port == 8767 and args.host == "127.0.0.1"
+    with pytest.raises(ValueError, match="仅绑定本机"):
+        ReviewServer(root, host="0.0.0.0")
+
+
+def test_hand_qc_mounted_same_origin_and_separate_reviews(batch, tmp_path):
+    from test_hand_qc import dataset, wait_web_job
+
+    from ego_pipeline.hand_qc.service import run
+    from ego_pipeline.hand_qc.workbench import Workbench
+
+    server, root, _ = batch
+    manifest, _, _ = dataset(tmp_path / "hand-input")
+    result = run(manifest, root / "hand-qc")
+    rid = result["run_id"]
+    status, _, homepage = request(server, "/")
+    assert status == 200 and b'nav-hand-qc' in homepage and b'hand-qc-frame' in homepage
+    status, headers, page = request(server, "/hand-qc/")
+    assert status == 200
+    assert b'const QC_BASE = "/hand-qc"' in page
+    assert b'__QC_BASE__' not in page and b'8767' not in page
+    assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+    assert "'nonce-" in headers["Content-Security-Policy"]
+    assert request(server, "/hand-qc")[0] == 302
+    status, _, page = request(server, "/hand-qc/review?run=" + rid)
+    assert status == 200 and b'const QC_BASE = "/hand-qc"' in page
+    workspace = data(server, "/hand-qc/api/workbench")
+    assert workspace["batches"][0]["run_id"] == rid
+    assert "csrf_token" in data(server, "/api/batch")  # 原预检接口仍独立。
+    report = data(server, "/hand-qc/api/source?id=sample&run=" + rid)
+    status, _, media = request(server, "/hand-qc/api/video?id=sample&run=" + rid,
+                               headers={"Range": "bytes=0-19"})
+    assert status == 206 and len(media) == 20
+    status, _, still = request(server, "/hand-qc/api/still?id=sample&frame=3&run=" + rid)
+    assert status == 200 and still.startswith(b'\xff\xd8')
+    frame = data(server, "/hand-qc/api/frame?id=sample&frame=3&run=" + rid)
+    by_time = data(server, "/hand-qc/api/frame?id=sample&time=" + str(frame["timestamp_s"]) + "&run=" + rid)
+    assert by_time["frame_index"] == frame["frame_index"] == 3
+    assert request(server, "/hand-qc/api/frame?id=sample&time=nan&run=" + rid)[0] == 400
+    review = {"kind": "audit", "run_id": rid, "source_id": "sample", "reviewer": "测试",
+              "start_s": report["start_s"], "end_s": report["end_s"], "complete": True, "issues": []}
+    headers = {"Content-Type": "application/json", "X-QC-Token": workspace["token"]}
+    path = "/hand-qc/api/review?run=" + rid
+    assert request(server, path, "POST", json.dumps(review), headers)[0] == 200
+    assert len(data(server, "/hand-qc/api/reviews?run=" + rid)) == 1
+    assert not data(server, "/api/report/good")["history"]
+    status, _, job = request(server, "/hand-qc/api/jobs", "POST",
+                            json.dumps({"kind": "evaluate", "run_id": rid}), headers)
+    assert status == 202
+    jid = json.loads(job)["id"]
+    done = wait_web_job(Workbench(root / "hand-qc"), jid)
+    assert done["status"] == "completed"
+    assert data(server, "/hand-qc/api/job-artifact?job=" + jid + "&name=evaluation.json")["run_id"] == rid
+    headers["Origin"] = "https://example.com"
+    assert request(server, path, "POST", json.dumps(review), headers)[0] == 403
+    assert request(server, "/hand-qc/api/batch?run=../../outside")[0] == 400
+
+
+def test_unified_cli_accepts_existing_hand_qc_directory():
+    args = _parser().parse_args(["precheck-web", "--run-dir", "/data/precheck", "--hand-qc-dir", "/data/hand-qc"])
+    assert args.hand_qc_dir == "/data/hand-qc"

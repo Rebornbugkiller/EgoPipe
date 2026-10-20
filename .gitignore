@@ -228,3 +228,12 @@ sample_sources.json
 !/scripts/profile_wilor_gpu.py
 !/docs/long-video.md
 !/docs/determinism.md
+
+# Video and hand pose quality review.
+!/configs/hand-qc.yaml
+!/configs/precheck.yaml
+!/docs/hand-qc.md
+!/docs/precheck.md
+!/tests/test_hand_qc.py
+!/tests/test_precheck.py
+!/tests/test_precheck_web.py
