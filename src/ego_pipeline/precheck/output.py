@@ -27,6 +27,20 @@ def admission_record(report, route, snapshot):
         "report_path": str(snapshot / "reports" / (report["source"]["source_id"] + ".json"))}
 
 
+def pending_record(report, route, snapshot, mode):
+    """排队状态与原质检结论分开；report 模式的候选通过也尚未获准标注。"""
+    source, outcome = report["source"], report["routes"][route]
+    return {"schema_version": SCHEMA_VERSION, "source_id": source["source_id"],
+        "video_path": source["video_path"], "source_sha256": source.get("sha256"),
+        "route": route, "decision": outcome["decision"], "reasons": outcome["reasons"],
+        "quality_decision": outcome, "report_id": report["report_id"],
+        "analysis_key": report["analysis_key"], "policy_key": report["policy_key"],
+        "rules_revision": report["rules_revision"], "snapshot": str(snapshot),
+        "report_path": str(snapshot / "reports" / (source["source_id"] + ".json")),
+        "mode": mode, "workflow_status": "pending", "annotation_eligible": False,
+        "requires_manual_confirmation": False}
+
+
 def publish(snapshot, reports, config, batch_cost):
     snapshot = Path(snapshot)
     snapshot.mkdir(parents=True, exist_ok=False)
@@ -61,15 +75,21 @@ def publish(snapshot, reports, config, batch_cost):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]) if rows else [])
         writer.writeheader()
         writer.writerows(rows)
+    workflow = {}
     for route in ROUTES:
         candidates = [admission_record(r, route, snapshot) for r in reports if r["routes"][route]["decision"] == "pass"]
+        accepted = candidates if config["mode"] == "enforce" else []
+        pending = [pending_record(r, route, snapshot, config["mode"]) for r in reports
+                   if config["mode"] != "enforce" or r["routes"][route]["decision"] != "pass"]
         write_jsonl(snapshot / f"candidates.{route}.jsonl", candidates)
-        write_jsonl(snapshot / f"accepted.{route}.jsonl", candidates if config["mode"] == "enforce" else [])
+        write_jsonl(snapshot / f"accepted.{route}.jsonl", accepted)
+        write_jsonl(snapshot / f"pending.{route}.jsonl", pending)
+        workflow[route] = {"eligible": len(accepted), "pending": len(pending)}
         for state in ("exclude", "review", "error"):
             write_jsonl(snapshot / f"{state}.{route}.jsonl",
                         [r for r in reports if r["routes"][route]["decision"] == state])
     summary = {"schema_version": SCHEMA_VERSION, "mode": config["mode"], "sources": len(reports),
-               "routes": stats, "cost": batch_cost, "production_gate_integrated": False,
+               "routes": stats, "workflow": workflow, "cost": batch_cost, "production_gate_integrated": False,
                "quality_accuracy_claim": False, "snapshot": str(snapshot)}
     write_json(snapshot / "summary.json", summary)
     page = ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>Ego 原始视频预检</title>'

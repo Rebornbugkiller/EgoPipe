@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 const labels = {
   pass: "通过",
   exclude: "已排除",
-  review: "待人工复核",
+  review: "待处理",
   error: "检查失败",
 };
 const routes = { caption: "动作描述", handpose: "手部标注" };
@@ -20,7 +20,7 @@ const reasons = {
   exact_duplicate: "完全重复的视频",
   invalid_media: "视频文件损坏或无有效视频流",
   check_failed: "检查未完成",
-  rules_uncalibrated: "规则尚未校准，需要人工判断",
+  rules_uncalibrated: "规则尚未校准，暂不打标",
   hand_detector_unavailable: "未配置手部检测器",
   hand_detector_failed: "手部检测执行失败",
   incomplete_decode: "全片解码未完成",
@@ -31,11 +31,11 @@ const reasons = {
   source_changed_during_check: "检查期间源文件发生变化",
   source_changed_during_hash: "计算指纹期间源文件发生变化",
   nonmonotonic_timestamps: "视频时间戳不连续",
-  unsupported_display_matrix: "显示方向需要复核",
-  unsupported_color_format: "色彩格式需要复核",
+  unsupported_display_matrix: "显示方向待处理",
+  unsupported_color_format: "色彩格式待处理",
   analysis_cache_or_worker_failed: "检测进程或缓存读取失败",
   worker_timeout: "检测超时",
-  unsupported_hdr: "HDR 画面需要复核",
+  unsupported_hdr: "HDR 画面待处理",
   no_video_stream: "没有视频轨",
   empty_file: "空文件",
   decode_error: "视频解码失败",
@@ -101,8 +101,9 @@ const state = {
   batch: null,
   route: new URLSearchParams(location.search).get("route") === "handpose" ? "handpose" : "caption",
   status: "all",
+  diagnostic: "all",
   query: "",
-  sort: "review",
+  sort: "pending",
   page: 0,
   pageSize: 16,
   selected: null,
@@ -177,6 +178,20 @@ const outcomeLabel = (outcome) => {
   return `AI 质检${label}`;
 };
 const outcomeBadge = (outcome, prefix = "") => badge(outcome.decision, prefix, outcomeLabel(outcome));
+function workflowStatus(record, route = state.route, batch = state.batch) {
+  const supplied = record.workflow?.[route]?.annotation_eligible;
+  const eligible = typeof supplied === "boolean" ? supplied
+    : batch.mode === "enforce" && record.routes[route].decision === "pass";
+  return eligible ? "eligible" : "pending";
+}
+function workflowBadge(record, route = state.route, prefix = "") {
+  const eligible = workflowStatus(record, route) === "eligible";
+  return badge(eligible ? "pass" : "review", prefix, eligible ? "合格" : "待处理");
+}
+function exportName(kind, route = state.route, mode = state.batch.mode) {
+  if (kind === "pass") kind = mode === "report" ? "candidates" : "accepted";
+  return kind.endsWith(".csv") ? kind : `${kind}.${route}.jsonl`;
+}
 function reason(code) {
   if (reasons[code]) return reasons[code];
   if (code.startsWith("policy:"))
@@ -215,7 +230,9 @@ function filtered() {
   return state.batch.rows
     .filter((r) => {
       const outcome = r.routes[state.route];
-      if (state.status !== "all" && outcome.decision !== state.status)
+      if (state.status !== "all" && workflowStatus(r) !== state.status)
+        return false;
+      if (state.diagnostic !== "all" && outcome.decision !== state.diagnostic)
         return false;
       const text = [
         r.name,
@@ -232,7 +249,8 @@ function filtered() {
         ? (b.duration_s || 0) - (a.duration_s || 0)
         : state.sort === "name"
           ? a.name.localeCompare(b.name, "zh-CN")
-          : priority[a.routes[state.route].decision] -
+          : Number(workflowStatus(a) === "eligible") - Number(workflowStatus(b) === "eligible") ||
+            priority[a.routes[state.route].decision] -
               priority[b.routes[state.route].decision] ||
             a.name.localeCompare(b.name, "zh-CN"),
     );
@@ -255,29 +273,29 @@ function renderOverview() {
     b.mode === "report" ? "仅报告模式" : "准入清单模式";
   $("mode-note").textContent = b.notice || (
     b.mode === "report"
-      ? "通过仅表示候选；人工结论会保存，本批次不会自动送标。"
-      : "通过清单可供调度器核验；其他状态均暂缓送标。");
-  for (const value of ["all", ...Object.keys(labels)]) {
+      ? "仅生成质检报告，不自动送标；包括通过候选在内，全部留在待处理。"
+      : "通过清单供自动标注使用；未通过的留在待处理，暂不打标。");
+  for (const value of ["all", "eligible", "pending"]) {
     const count =
       value === "all"
         ? b.rows.length
-        : b.rows.filter((r) => r.routes[state.route].decision === value).length;
+        : b.rows.filter((r) => workflowStatus(r) === value).length;
     $(`count-${value}`).textContent = count;
     const button = document.querySelector(`[data-status="${value}"]`);
     button.classList.toggle("active", state.status === value);
     button.setAttribute("aria-pressed", String(state.status === value));
   }
   const pending = b.rows.filter(
-    (r) => r.routes[state.route].decision === "review",
+    (r) => workflowStatus(r) === "pending",
   ).length;
   $("nav-review-count").textContent = pending;
   $("nav-review").classList.toggle(
     "active",
-    state.status === "review" && location.hash !== "#hand-qc",
+    state.status === "pending" && location.hash !== "#hand-qc",
   );
   $("nav-all").classList.toggle(
     "active",
-    state.status !== "review" && location.hash !== "#hand-qc",
+    state.status !== "pending" && location.hash !== "#hand-qc",
   );
   document.querySelectorAll("[data-route]").forEach((button) => {
     const selected = button.dataset.route === state.route;
@@ -286,6 +304,8 @@ function renderOverview() {
   });
   $("export-kind").options[1].textContent =
     b.mode === "report" ? "当前用途通过候选" : "当前用途通过清单";
+  $("pending-note").textContent = b.mode === "report"
+    ? "报告模式全部暂不打标" : "自动质检未通过，暂不打标";
 }
 function renderList() {
   const rows = filtered(),
@@ -302,22 +322,28 @@ function renderList() {
   $("video-list").innerHTML = visible.length
     ? visible
         .map((r) => {
-          const outcome = r.routes[state.route], status = outcome.decision;
+          const outcome = r.routes[state.route];
           const title = r.provenance?.title || r.name;
           const note = r.routes[state.route].reasons?.includes(
             "exact_duplicate",
           )
             ? "重复副本"
+            : state.batch.mode === "report" && outcome.decision === "pass"
+              ? "质检通过候选，报告模式暂不打标"
+            : outcome.decision === "error" || outcome.decision === "exclude"
+              ? `诊断：${outcomeLabel(outcome)}`
             : outcome.review
               ? outcome.review.review_kind === "ai" && outcome.review.decision === "review"
-                ? "AI 建议人工复核" : reviewLabel(outcome.review)
+                ? "AI 质检待处理" : reviewLabel(outcome.review)
               : `${r.sample_count} 个均匀样本`;
-          return `<button class="video-row ${state.selected === r.source_id ? "selected" : ""}" data-id="${esc(r.source_id)}" aria-label="${esc(title)}，${esc(outcomeLabel(outcome))}" aria-pressed="${state.selected === r.source_id}"><span class="thumb">${icon("film")}${r.has_evidence ? `<img src="${evidenceUrl(r.source_id)}" loading="lazy" alt="">` : ""}<span class="thumb-time">${time(r.duration_s)}</span></span><span><div class="row-title" title="${esc(r.name)}">${esc(title)}</div><div class="row-meta"><span>${r.width && r.height ? `${r.width} × ${r.height}` : "无画面信息"}</span>${r.duplicate_count > 1 ? "<span>· 同源副本</span>" : ""}</div><div class="row-bottom">${outcomeBadge(outcome)}<span class="row-note">${esc(note)}</span></div></span></button>`;
+          return `<button class="video-row ${state.selected === r.source_id ? "selected" : ""}" data-id="${esc(r.source_id)}" aria-label="${esc(title)}，${workflowStatus(r) === "eligible" ? "合格" : "待处理"}，${esc(outcomeLabel(outcome))}" aria-pressed="${state.selected === r.source_id}"><span class="thumb">${icon("film")}${r.has_evidence ? `<img src="${evidenceUrl(r.source_id)}" loading="lazy" alt="">` : ""}<span class="thumb-time">${time(r.duration_s)}</span></span><span><div class="row-title" title="${esc(r.name)}">${esc(title)}</div><div class="row-meta"><span>${r.width && r.height ? `${r.width} × ${r.height}` : "无画面信息"}</span>${r.duplicate_count > 1 ? "<span>· 同源副本</span>" : ""}</div><div class="row-bottom">${workflowBadge(r)}<span class="row-note">${esc(note)}</span></div></span></button>`;
         })
         .join("")
     : `<div class="empty-list">${icon("search")}没有符合条件的视频<br><button class="button" id="clear-filter">清除筛选</button></div>`;
   $("clear-filter")?.addEventListener("click", () => {
     state.status = "all";
+    state.diagnostic = "all";
+    $("diagnostic-kind").value = "all";
     state.query = "";
     $("search").value = "";
     applyFilter();
@@ -595,10 +621,10 @@ function renderDecision() {
     machine = d.machine_routes[state.route];
   const aiDeferred = outcome.review?.review_kind === "ai" && outcome.review.decision === "review";
   $("route-badges").innerHTML = Object.keys(routes)
-    .map((route) => outcomeBadge(r.routes[route], `${routes[route]} · `))
+    .map((route) => workflowBadge(r, route, `${routes[route]} · `))
     .join("");
   $("review-summary").innerHTML =
-    `当前用途 <b>${routes[state.route]}</b><br>当前结论 ${outcomeBadge(outcome)}<br><span>规则判断：${esc(labels[machine.decision])}${outcome.review ? ` · 已有${reviewLabel(outcome.review)}结论` : ""}</span>${outcome.review ? `<p>${aiDeferred ? "AI 质检待人工复核 · " : ""}${reviewLabel(outcome.review)}依据：${esc(outcome.review.evidence)}</p>` : ""}`;
+    `当前用途 <b>${routes[state.route]}</b><br>当前流程 ${workflowBadge(r)}<br>质检结论 ${outcomeBadge(outcome)}<br><span>规则判断：${esc(labels[machine.decision])}${outcome.review ? ` · 已有${reviewLabel(outcome.review)}结论` : ""}</span>${workflowStatus(r) === "pending" ? `<p>${state.batch.mode === "report" && outcome.decision === "pass" ? "报告模式只生成候选，暂不打标。" : "自动质检未通过，暂不打标。"}</p>` : ""}${outcome.review ? `<p>${aiDeferred ? "AI 质检待处理 · " : ""}${reviewLabel(outcome.review)}依据：${esc(outcome.review.evidence)}</p>` : ""}`;
   let stored = "";
   try {
     stored = localStorage.getItem("egopipe-reviewer") || "";
@@ -623,8 +649,8 @@ function renderDecision() {
       : "";
   $("save-note").textContent =
     d.mode === "report"
-      ? "保存后更新候选结论和历史；报告模式不会发布生产准入清单。"
-      : "保存时重新核对源文件；随后更新当前批次和准入清单。";
+      ? "可选：手动处理后更新候选结论和历史；报告模式不会发布生产准入清单。"
+      : "可选：手动处理时重新核对源文件，随后更新当前批次和准入清单；也可保持待处理。";
   $("form-error").hidden = true;
   const history = d.history
     .filter((h) => h.route === state.route)
@@ -807,6 +833,8 @@ function moveVideo(delta) {
 for (const button of document.querySelectorAll("[data-status]"))
   button.addEventListener("click", () => {
     state.status = button.dataset.status;
+    state.diagnostic = "all";
+    $("diagnostic-kind").value = "all";
     state.page = 0;
     applyFilter();
   });
@@ -829,12 +857,21 @@ for (const button of document.querySelectorAll("[data-metric]"))
 $("nav-all").addEventListener("click", () => {
   location.hash = "precheck";
   state.status = "all";
+  state.diagnostic = "all";
+  $("diagnostic-kind").value = "all";
   state.page = 0;
   applyFilter();
 });
 $("nav-review").addEventListener("click", () => {
   location.hash = "precheck";
-  state.status = "review";
+  state.status = "pending";
+  state.diagnostic = "all";
+  $("diagnostic-kind").value = "all";
+  state.page = 0;
+  applyFilter();
+});
+$("diagnostic-kind").addEventListener("change", () => {
+  state.diagnostic = $("diagnostic-kind").value;
   state.page = 0;
   applyFilter();
 });
@@ -871,10 +908,7 @@ $("show-boxes").addEventListener("change", () => {
 $("review-form").addEventListener("submit", saveReview);
 $("export").addEventListener("click", () => {
   if (!state.batch) return;
-  let name = $("export-kind").value;
-  if (name === "pass")
-    name = state.batch.mode === "report" ? "candidates" : "accepted";
-  if (!name.endsWith(".csv")) name += `.${state.route}.jsonl`;
+  const name = exportName($("export-kind").value);
   const a = document.createElement("a");
   a.href = `/api/export/${encodeURIComponent(name)}?snapshot=${encodeURIComponent(state.batch.snapshot)}`;
   a.download = name;
@@ -899,10 +933,10 @@ function showModule() {
   $("hand-qc-view").hidden = !hand;
   $("module-title").textContent = hand ? "手部标注" : "视频质检";
   $("nav-hand-qc").classList.toggle("active", hand);
-  $("nav-all").classList.toggle("active", !hand && state.status !== "review");
+  $("nav-all").classList.toggle("active", !hand && state.status !== "pending");
   $("nav-review").classList.toggle(
     "active",
-    !hand && state.status === "review",
+    !hand && state.status === "pending",
   );
   $("module-hand-qc").classList.toggle("active", hand);
   $("module-precheck").classList.toggle("active", !hand);

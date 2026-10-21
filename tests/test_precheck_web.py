@@ -2,6 +2,9 @@
 
 import http.client
 import json
+import re
+import shutil
+import subprocess
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,6 +13,7 @@ import pytest
 from test_precheck import jsonl, settings, video
 
 from ego_pipeline.cli import _parser, main
+from ego_pipeline.contracts import digest, file_digest
 from ego_pipeline.precheck import service
 from ego_pipeline.precheck.web import ReviewServer
 
@@ -253,9 +257,9 @@ def test_review_kind_rejects_unknown_values_without_writing(batch):
 
 
 @pytest.mark.parametrize("sid,expected", [("good", "review"), ("broken", "exclude")])
-def test_ai_anomaly_is_saved_for_human_without_admission(batch, sid, expected):
+def test_ai_anomaly_stays_pending_without_admission(batch, sid, expected):
     server, root, _ = batch
-    evidence = "AI 发现手部遮挡或检查异常，需要人工确认，暂不送标"
+    evidence = "AI 发现手部遮挡或检查异常，留待处理，暂不打标"
     payload, headers = review_payload(server, sid, route="handpose", review_kind="ai",
                                       decision="review", evidence=evidence)
     assert post(server, payload, headers)[0] == 200
@@ -266,6 +270,123 @@ def test_ai_anomaly_is_saved_for_human_without_admission(batch, sid, expected):
     assert detail["history"][-1]["review_kind"] == "ai"
     assert not request(server, "/api/export/accepted.handpose.jsonl")[2]
     assert len(service.reviews_history(root)) == 1
+
+
+def test_pending_ui_keeps_optional_manual_actions_and_compatible_status(batch):
+    server, _, _ = batch
+    page = request(server, "/")[2].decode()
+    script = request(server, "/app.js")[2].decode()
+    assert 'aria-label="预检待处理"' in page
+    assert "自动质检未通过，暂不打标" in page
+    assert "不要求逐条人工复核" in page
+    assert "质检结论与可选处理" in page
+    assert 'id="review-form"' in page and 'id="history-list"' in page
+    assert 'value="pass"' in page and 'value="exclude"' in page
+    assert 'review: "待处理"' in script and "AI 质检待处理" in script
+    assert "AI 建议人工复核" not in script and "待人工复核" not in script
+    assert 'review_kind: "human"' in script  # Optional manual submission keeps its identity.
+    report = data(server, "/api/report/good")["report"]
+    assert report["routes"]["caption"]["decision"] == "review"
+    assert not request(server, "/api/export/accepted.caption.jsonl")[2]
+
+
+@pytest.fixture(params=["enforce", "report"])
+def mixed_workflow_batch(tmp_path, request):
+    """合成四种报告结论，仅验证展示/导出契约，不运行或声称通过媒体检测。"""
+    root = tmp_path / "mixed"
+    root.mkdir()
+    config = settings()
+    config["mode"] = request.param
+    reports = []
+    for decision in ("pass", "review", "exclude", "error"):
+        source_path = tmp_path / f"synthetic-{decision}.mp4"
+        source_path.write_bytes(f"synthetic workflow test: {decision}".encode())
+        source = {"source_id": decision, "video_path": str(source_path), "sha256": file_digest(source_path),
+                  "size_bytes": source_path.stat().st_size}
+        reports.append({"source": source, "analysis": {"status": "complete", "hand_status": "complete",
+                        "metadata": {}, "coverage": {}, "metrics": {}}, "analysis_dir": str(tmp_path),
+                        "analysis_key": digest(decision), "policy_key": digest(config["rules"]),
+                        "rules_revision": config["rules"]["revision"], "created_at": 1,
+                        "report_id": digest(source),
+                        "routes": {route: {"decision": decision, "reasons": ["synthetic-test-only"]}
+                                   for route in ("caption", "handpose")}})
+    service.finish_batch(root, reports, config, {})
+    with running(root) as server:
+        yield server, request.param
+
+
+def test_pending_export_and_http_workflow_cover_all_noneligible_states(mixed_workflow_batch):
+    server, mode = mixed_workflow_batch
+    listing = data(server, "/api/batch")
+    eligible = {"pass"} if mode == "enforce" else set()
+    pending = {"pass", "review", "exclude", "error"} - eligible
+    for route in ("caption", "handpose"):
+        assert listing["summary"]["workflow"][route] == {"eligible": len(eligible), "pending": len(pending)}
+        assert {row["source_id"] for row in listing["rows"]
+                if row["workflow"][route]["annotation_eligible"]} == eligible
+        assert {row["source_id"] for row in listing["rows"]
+                if row["workflow"][route]["workflow_status"] == "pending"} == pending
+        status, _, content = request(server, f"/api/export/pending.{route}.jsonl")
+        assert status == 200
+        exported = [json.loads(line) for line in content.splitlines()]
+        assert {row["source_id"] for row in exported} == pending
+        assert all(not row["annotation_eligible"] and row["workflow_status"] == "pending" for row in exported)
+        assert {row["decision"] for row in exported} == pending  # Original diagnoses stay intact.
+        for original in ("review", "exclude", "error"):
+            legacy = request(server, f"/api/export/{original}.{route}.jsonl")
+            assert legacy[0] == 200 and len(legacy[2].splitlines()) == 1
+    for row in listing["rows"]:
+        detail = data(server, f"/api/report/{row['source_id']}")
+        assert detail["workflow"] == row["workflow"]
+        assert detail["report"]["routes"] == row["routes"]
+    page = request(server, "/")[2].decode()
+    assert re.findall(r'data-status="([^"]+)"', page) == ["all", "eligible", "pending"]
+    assert '<option value="pending">当前用途待处理清单</option>' in page
+    assert 'id="diagnostic-kind"' in page
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="前端契约执行需要 Node.js")
+def test_frontend_pending_filter_counts_and_export_match_http(mixed_workflow_batch):
+    server, mode = mixed_workflow_batch
+    listing = data(server, "/api/batch")
+    script = request(server, "/app.js")[2].decode()
+    definitions = script.split('\nfor (const button of document.querySelectorAll("[data-status]"))', 1)[0]
+    harness = """
+const elements = new Map();
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {textContent: '', options: [{}, {}],
+    classList: {toggle() {}}, setAttribute() {}});
+  return elements.get(id);
+}
+globalThis.location = {search: '', hash: '#precheck'};
+globalThis.document = {getElementById: element, querySelector: element, querySelectorAll: () => []};
+"""
+    checks = """
+state.batch = BATCH;
+state.route = 'handpose';
+renderOverview();
+state.status = 'pending';
+const pending = filtered().map(row => row.source_id).sort();
+state.status = 'eligible';
+const eligible = filtered().map(row => row.source_id).sort();
+state.status = 'pending'; state.diagnostic = 'error';
+const errors = filtered().map(row => row.source_id);
+console.log(JSON.stringify({pending, eligible, errors,
+  counts: ['all', 'eligible', 'pending'].map(key => element('count-' + key).textContent),
+  sidebar: element('nav-review-count').textContent,
+  pendingExport: exportName('pending'), passExport: exportName('pass')}));
+""".replace("BATCH", json.dumps(listing))
+    result = subprocess.run([shutil.which("node"), "-e", harness + definitions + checks],
+                            check=True, capture_output=True, text=True)
+    actual = json.loads(result.stdout)
+    assert actual["pending"] == (["error", "exclude", "review"] if mode == "enforce"
+                                  else ["error", "exclude", "pass", "review"])
+    assert actual["eligible"] == (["pass"] if mode == "enforce" else [])
+    assert actual["errors"] == ["error"]
+    assert actual["counts"] == [4, 1 if mode == "enforce" else 0, 3 if mode == "enforce" else 4]
+    assert actual["sidebar"] == len(actual["pending"])
+    assert actual["pendingExport"] == "pending.handpose.jsonl"
+    assert actual["passExport"] == ("accepted" if mode == "enforce" else "candidates") + ".handpose.jsonl"
 
 
 def test_legacy_review_history_defaults_to_human(batch):

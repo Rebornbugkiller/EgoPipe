@@ -82,10 +82,10 @@
           ><button
             id="nav-review"
             class="nav-item"
-            title="预检人工复核"
-            aria-label="预检人工复核"
+            title="预检待处理"
+            aria-label="预检待处理"
           >
-            <svg><use href="#i-review" /></svg><span>人工复核</span
+            <svg><use href="#i-review" /></svg><span>待处理</span
             ><b id="nav-review-count">0</b>
           </button>
           <button
@@ -126,7 +126,7 @@
             <div>
               <div class="eyebrow accent">RAW VIDEO REVIEW</div>
               <h1>原始视频质检</h1>
-              <p>把可用的视频留下来，把需要判断的内容看清楚。</p>
+              <p>合格视频进入自动标注，未通过的留在待处理。</p>
             </div>
             <div class="heading-actions">
               <span id="mode-badge" class="mode-badge">仅报告模式</span
@@ -147,7 +147,7 @@
                 </button>
               </div>
             </div>
-            <p id="mode-note">当前结论用于筛选与复核，原文件始终保留。</p>
+            <p id="mode-note">自动质检未通过，暂不打标；原文件始终保留。</p>
           </div>
           <section class="stats" aria-label="状态筛选">
             <button class="stat active" data-status="all">
@@ -156,29 +156,17 @@
               </div>
               <strong id="count-all">—</strong><small>本批次原始视频</small>
             </button>
-            <button class="stat pass" data-status="pass">
+            <button class="stat pass" data-status="eligible">
               <div class="stat-label">
-                <span>通过</span><svg><use href="#i-check" /></svg>
+                <span>合格</span><svg><use href="#i-check" /></svg>
               </div>
-              <strong id="count-pass">—</strong><small>当前用途检查合格</small>
+              <strong id="count-eligible">—</strong><small>当前用途已获准标注</small>
             </button>
-            <button class="stat exclude" data-status="exclude">
+            <button class="stat review" data-status="pending">
               <div class="stat-label">
-                <span>已排除</span><svg><use href="#i-cross" /></svg>
+                <span>待处理</span><svg><use href="#i-review" /></svg>
               </div>
-              <strong id="count-exclude">—</strong><small>不进入本次标注</small>
-            </button>
-            <button class="stat review" data-status="review">
-              <div class="stat-label">
-                <span>待人工复核</span><svg><use href="#i-review" /></svg>
-              </div>
-              <strong id="count-review">—</strong><small>需要进一步判断</small>
-            </button>
-            <button class="stat error" data-status="error">
-              <div class="stat-label">
-                <span>检查失败</span><svg><use href="#i-alert" /></svg>
-              </div>
-              <strong id="count-error">—</strong><small>检查未完成，暂缓</small>
+              <strong id="count-pending">—</strong><small id="pending-note">自动质检未通过，暂不打标</small>
             </button>
           </section>
           <div class="workspace-toolbar">
@@ -194,7 +182,7 @@
               <select id="export-kind" aria-label="选择导出的清单">
                 <option value="summary.csv">批次汇总 CSV</option>
                 <option value="pass">当前用途通过清单</option>
-                <option value="review">当前用途待复核清单</option>
+                <option value="pending">当前用途待处理清单</option>
                 <option value="exclude">当前用途排除清单</option>
                 <option value="error">当前用途失败清单</option></select
               ><button id="export" class="button">
@@ -202,12 +190,24 @@
               </button>
             </div>
           </div>
+          <details class="diagnostic-filters">
+            <summary>诊断筛选（可选，不改变流程状态）</summary>
+            <label>原质检结论
+              <select id="diagnostic-kind" aria-label="原质检结论筛选">
+                <option value="all">全部诊断</option>
+                <option value="pass">质检通过／候选</option>
+                <option value="review">不确定或条件不足</option>
+                <option value="exclude">已排除</option>
+                <option value="error">检查失败</option>
+              </select>
+            </label>
+          </details>
           <div class="workspace">
             <section class="library panel" aria-label="视频列表">
               <div class="panel-heading">
                 <h2>视频列表 <span id="filtered-count">0</span></h2>
                 <select id="sort" aria-label="视频排序">
-                  <option value="review">待复核优先</option>
+                  <option value="pending">待处理优先</option>
                   <option value="name">名称顺序</option>
                   <option value="duration">时长从长到短</option>
                 </select>
@@ -323,13 +323,13 @@
                   </section>
                   <section class="review-panel panel">
                     <div class="panel-heading">
-                      <h2>质检结论与复核</h2>
+                      <h2>质检结论与可选处理</h2>
                       <svg class="accent"><use href="#i-review" /></svg>
                     </div>
                     <div id="review-summary" class="review-summary"></div>
                     <form id="review-form">
                       <label class="field"
-                        >人工复核人<input
+                        >人工复核人（可选处理时填写）<input
                           id="reviewer"
                           maxlength="100"
                           required
@@ -413,7 +413,10 @@
       </div>
       <p>先选择标注用途，再筛选视频。手部标注与动作描述的结论相互独立。</p>
       <p>
-        查看原视频和抽样证据后，填写复核人、判断依据，保存通过或排除结论。系统会重新核对源文件，并保留历史。
+        自动质检合格的视频供自动标注使用，未通过的视频留在“待处理”，暂不打标；不要求逐条人工复核。
+      </p>
+      <p>
+        如需手动处理，可查看原视频和抽样证据后填写复核人、判断依据，保存通过或排除结论。系统会重新核对源文件，并保留历史；也可以继续保留待处理状态。
       </p>
       <p>
         “检查失败”表示检查没有完成。“已排除”表示当前用途不进入标注。损坏、检查失败或采样不完整的视频不能被人工直接改成通过。

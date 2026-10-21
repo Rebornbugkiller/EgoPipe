@@ -51,6 +51,14 @@ def media_state(report):
     return "available"
 
 
+def workflow_state(report, mode):
+    """流程待处理包含所有尚未获准标注的结论，原诊断状态单独保留。"""
+    return {route: {"annotation_eligible": mode == "enforce" and report["routes"][route]["decision"] == "pass",
+                    "workflow_status": "eligible" if mode == "enforce"
+                    and report["routes"][route]["decision"] == "pass" else "pending"}
+            for route in ROUTES}
+
+
 class ReviewStore:
     def __init__(self, root):
         self.root = Path(root).resolve() if root is not None else None
@@ -111,6 +119,7 @@ class ReviewStore:
                         "height": meta.get("height"),
                         "fps": meta.get("fps"),
                         "routes": r["routes"],
+                        "workflow": workflow_state(r, self.config["mode"]),
                         "created_at": r["created_at"],
                         "source_sha256": source.get("sha256"),
                         "has_evidence": bool(a.get("evidence")),
@@ -140,6 +149,7 @@ class ReviewStore:
             return {
                 "snapshot": self.snapshot.name,
                 "report": r,
+                "workflow": workflow_state(r, self.config["mode"]),
                 "media_state": media_state(r),
                 "machine_routes": evaluate_policy(r["analysis"], self.config["rules"]),
                 "can_pass": {route: reviewable(r, route) for route in ROUTES},
@@ -326,7 +336,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[:2] == ["api", "export"]:
             allowed = {"summary.csv", "reports.jsonl"} | {
                 f"{kind}.{route}.jsonl"
-                for kind in ("accepted", "candidates", "exclude", "review", "error")
+                for kind in ("accepted", "candidates", "pending", "exclude", "review", "error")
                 for route in ROUTES
             }
             if parts[2] not in allowed:

@@ -183,6 +183,84 @@ def test_report_mode_never_publishes_dispatchable_entries(tmp_path):
         service.verify_admission(candidate, route="caption", config=calibrated("enforce"))
 
 
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_workflow_pending_preserves_decisions_and_tracks_actual_eligibility(tmp_path, mode):
+    from ego_pipeline.contracts import digest
+    from ego_pipeline.precheck.output import admission_record, publish
+
+    config = validate_settings({"mode": mode})
+    states = [("pass", "pass"), ("review", "pass"), ("exclude", "review"),
+              ("error", "error"), ("pass", "exclude")]
+    reports = []
+    for index, (handpose, caption) in enumerate(states):
+        source = {"source_id": f"synthetic-{index}", "video_path": str(tmp_path / f"synthetic-{index}.mp4")}
+        if handpose != "error":
+            source["sha256"] = str(index + 1) * 64
+        reports.append({"schema_version": "ego.precheck.v1", "source": source,
+                        "analysis": {"metadata": {"duration_s": 1}, "evidence": []},
+                        "analysis_dir": str(tmp_path), "analysis_key": "a" * 64,
+                        "policy_key": digest(config["rules"]), "rules_revision": config["rules"]["revision"],
+                        "report_id": digest(source), "routes": {
+                            "handpose": {"decision": handpose, "reasons": ["original-handpose-" + handpose]},
+                            "caption": {"decision": caption, "reasons": ["original-caption-" + caption]}}})
+    unchanged = copy.deepcopy(reports)
+    current = tmp_path / "published"
+    summary = publish(current, reports, config, {})
+    assert reports == unchanged
+    assert json.loads((current / "summary.json").read_text()) == summary
+    for route in ("handpose", "caption"):
+        candidates = service.read_jsonl(current / f"candidates.{route}.jsonl")
+        accepted = service.read_jsonl(current / f"accepted.{route}.jsonl")
+        pending = service.read_jsonl(current / f"pending.{route}.jsonl")
+        expected_candidates = [admission_record(r, route, current) for r in reports
+                               if r["routes"][route]["decision"] == "pass"]
+        assert candidates == expected_candidates
+        assert accepted == (expected_candidates if mode == "enforce" else [])
+        accepted_ids = {row["source_id"] for row in accepted}
+        pending_by_id = {row["source_id"]: row for row in pending}
+        assert set(pending_by_id) == {r["source"]["source_id"] for r in reports} - accepted_ids
+        assert not accepted_ids.intersection(pending_by_id)
+        assert summary["routes"][route] == {"pass": 2, "review": 1, "exclude": 1, "error": 1}
+        assert summary["workflow"][route] == {"eligible": len(accepted), "pending": len(pending)}
+        assert len(accepted) + len(pending) == summary["sources"] == 5
+        for report in reports:
+            sid = report["source"]["source_id"]
+            if sid not in pending_by_id:
+                continue
+            row, outcome = pending_by_id[sid], report["routes"][route]
+            assert row["workflow_status"] == "pending" and row["annotation_eligible"] is False
+            assert row["requires_manual_confirmation"] is False
+            assert row["mode"] == mode and row["route"] == route
+            assert row["decision"] == outcome["decision"] and row["reasons"] == outcome["reasons"]
+            assert row["quality_decision"] == outcome
+            assert row["source_sha256"] == report["source"].get("sha256")
+            assert row["report_id"] == report["report_id"] and row["snapshot"] == str(current)
+            assert json.loads(Path(row["report_path"]).read_text()) == report
+            with pytest.raises(ValueError):
+                service.verify_admission(row, route=route, config=config)
+        for state in ("review", "exclude", "error"):
+            assert service.read_jsonl(current / f"{state}.{route}.jsonl") == [
+                r for r in reports if r["routes"][route]["decision"] == state]
+        if mode == "report":
+            assert {row["source_id"] for row in candidates}.issubset(pending_by_id)
+            assert sum(row["decision"] == "pass" for row in pending) == 2
+        else:
+            assert all(row["decision"] != "pass" for row in pending)
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_empty_workflow_has_zero_counts_and_empty_pending_exports(tmp_path, mode):
+    from ego_pipeline.precheck.output import publish
+
+    current = tmp_path / "published"
+    summary = publish(current, [], validate_settings({"mode": mode}), {})
+    assert summary["sources"] == 0
+    for route in ("handpose", "caption"):
+        assert summary["workflow"][route] == {"eligible": 0, "pending": 0}
+        assert service.read_jsonl(current / f"pending.{route}.jsonl") == []
+        assert service.read_jsonl(current / f"accepted.{route}.jsonl") == []
+
+
 @pytest.mark.parametrize("review_kind", [None, "human", "ai"])
 def test_review_binds_identity_and_history_and_revokes_old_manifest(tmp_path, review_kind):
     source = video(tmp_path / "input" / "a.mp4")
