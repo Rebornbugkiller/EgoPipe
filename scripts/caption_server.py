@@ -168,6 +168,30 @@ print(json.dumps({"python": sys.version.split()[0], "packages": packages,
     return {**info, "runtime_revision": revision, "runtime_content_sha256": digest(info)}
 
 
+def verify_cuda_devices(python, cards, environment, run=subprocess.run):
+    """vLLM 0.19.1 需要数字卡号；先在同一 CUDA 环境实查它们对应的 UUID。"""
+    source = '''import json, torch
+devices = [{"ordinal": i, "uuid": str(torch.cuda.get_device_properties(i).uuid)}
+           for i in range(torch.cuda.device_count())]
+print(json.dumps({"devices": devices}))
+'''
+    value = run([str(python), "-c", source], env=environment, capture_output=True,
+                text=True, check=True, timeout=60)
+    try:
+        devices = json.loads(value.stdout)["devices"]
+        expected = [str(card["uuid"]).lower().removeprefix("gpu-") for card in cards]
+        actual = [str(device["uuid"]).lower().removeprefix("gpu-") for device in devices]
+        ordinals = [device["ordinal"] for device in devices]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("无法确认模型环境的 CUDA 卡号与 GPU UUID 对应关系") from exc
+    if actual != expected or ordinals != list(range(len(cards))):
+        raise ValueError("CUDA 数字卡号对应的 GPU UUID 与所选卡不一致，拒绝启动")
+    return {"cuda_device_order": environment["CUDA_DEVICE_ORDER"],
+            "cuda_visible_devices": environment["CUDA_VISIBLE_DEVICES"],
+            "devices": [{"ordinal": i, "index": card["index"], "uuid": card["uuid"]}
+                        for i, card in enumerate(cards)]}
+
+
 def stop(runtime_dir, execute=False):
     state = json.loads((Path(runtime_dir) / "service-state.json").read_text())
     if state.get("status") != "running":
@@ -224,9 +248,18 @@ def serve(config, python, requested, runtime_dir, media_root, execute=False, *, 
                     and previous.get("supervisor_start_ticks") is not None):
                 raise ValueError("此目录已有运行中的模型；两模型必须顺序启动")
         # 锁住后重新核对，避免预检后别人抢占 GPU。
-        select_gpus(gpu_inventory(), [card["uuid"] for card in cards])
+        cards = select_gpus(gpu_inventory(), [card["uuid"] for card in cards])
+        result["gpus"] = cards
         environment = dict(os.environ)
-        environment["CUDA_VISIBLE_DEVICES"] = ",".join(card["uuid"] for card in cards)
+        # vLLM 0.19.1 用 int() 解析这项，直接传 UUID 会在模型检查阶段退出。
+        # PCI 顺序也不能保证与 NVML 编号一致，所以必须实查所选数字卡号的 UUID。
+        environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        environment["CUDA_VISIBLE_DEVICES"] = ",".join(card["index"] for card in cards)
+        cuda_mapping = verify_cuda_devices(interpreter, cards, environment)
+        # 探针已退出并释放 CUDA 上下文，再核对一次现场占用与数字编号。
+        fresh_cards = select_gpus(gpu_inventory(), [card["uuid"] for card in cards])
+        if [card["index"] for card in fresh_cards] != [card["index"] for card in cards]:
+            raise ValueError("CUDA 映射核验后 GPU 数字编号发生变化，拒绝启动")
         if config["model"].get("api_key_env"):
             key_name = config["model"]["api_key_env"]
             if not environment.get(key_name):
@@ -239,6 +272,7 @@ def serve(config, python, requested, runtime_dir, media_root, execute=False, *, 
                                  start_new_session=True)
         stack.callback(_stop_child, child)
         write_json(runtime_dir / "runtime-manifest.json", {**runtime, "gpus": cards,
+                                                         "cuda_mapping": cuda_mapping,
                                                          "model_id": config["model"]["id"],
                                                          "revision": config["model"]["revision"]})
         state = {**result, "status": "running", "started_at": started,

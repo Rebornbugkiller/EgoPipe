@@ -30,6 +30,10 @@ uv pip install --python /opt/envs/ego-caption/bin/python --torch-backend cu128 \
 
 本配置按 [CUDA 12.8 GA 原生驱动要求](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/index.html)检查 Linux 驱动至少为 570.26。550 系列会被拒绝；没有启用尚未验收的兼容模式，也不会修改共享驱动。
 
+2026-10-21 现场检查：`cluster_3` 的 570.211.01 驱动满足要求，`cluster_4` 的 550.144.03 不满足。Caption 使用前者的独立环境，手部几何继续使用后者的原环境。两边共享 EFS 的固定版本权重，不能把缓存下载完成当作模型服务已经可用。
+
+vLLM 0.19.1 在查询显卡时会把 `CUDA_VISIBLE_DEVICES` 解析为整数，直接传 `GPU-…` UUID 会导致启动失败。启动器仍按 UUID 选卡、加锁和复查占用，只向模型进程传数字编号，并固定 `CUDA_DEVICE_ORDER=PCI_BUS_ID`。启动前用同一模型 Python 和 CUDA 环境读取实际可见设备的 UUID，逐卡核对顺序并保存到 `runtime-manifest.json` 的 `cuda_mapping`；映射不一致或探针退出后显卡被占用就拒绝启动，不假设 CUDA 编号一定等于 `nvidia-smi` 编号。
+
 先把样例复制为现场配置，并将 `service_accounting` 改成本轮服务记录的绝对路径。下面两份现场配置分别填写 `/data/caption-services/cosmos/service-accounting.json` 和 `/data/caption-services/qwen/service-accounting.json`。创建临时媒体根目录后，使用核心项目的 Python 只读预检；默认不会创建服务运行目录、启动服务或下载权重。`--gpus` 必须明确指定最多四张 A800 80GB，编号或 UUID 均可。已有占用、重复选择和非本配置硬件会被拒绝。
 
 ```bash

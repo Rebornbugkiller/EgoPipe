@@ -109,6 +109,39 @@ def test_runtime_inspection_only_returns_version_and_commit():
         server.inspect_runtime("/opt/python", "nvidia/Cosmos3-Super", run)
 
 
+def test_cuda_probe_checks_real_uuid_order_with_numeric_visibility():
+    cards = [card(3), card(1)]
+    environment = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "3,1"}
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(stdout=json.dumps({"devices": [{"ordinal": 0, "uuid": "3"},
+                                                                 {"ordinal": 1, "uuid": "GPU-1"}]}))
+
+    result = server.verify_cuda_devices("/opt/caption/python", cards, environment, run)
+    assert calls[0][0][0] == "/opt/caption/python"
+    assert calls[0][1]["env"] == environment
+    assert calls[0][1]["timeout"] == 60
+    assert result["cuda_visible_devices"] == "3,1"
+    assert [device["uuid"] for device in result["devices"]] == ["GPU-3", "GPU-1"]
+
+
+@pytest.mark.parametrize("devices", [
+    [{"ordinal": 0, "uuid": "GPU-1"}, {"ordinal": 1, "uuid": "GPU-3"}],
+    [{"ordinal": 0, "uuid": "GPU-3"}],
+    [{"ordinal": 1, "uuid": "GPU-3"}, {"ordinal": 0, "uuid": "GPU-1"}],
+    [{"ordinal": 0}],
+])
+def test_cuda_probe_rejects_wrong_mapping_or_incomplete_identity(devices):
+    def run(*args, **kwargs):
+        return SimpleNamespace(stdout=json.dumps({"devices": devices}))
+
+    with pytest.raises(ValueError, match="UUID"):
+        server.verify_cuda_devices("/opt/caption/python", [card(3), card(1)],
+                                   {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "3,1"}, run)
+
+
 
 
 
@@ -130,6 +163,15 @@ def test_supervisor_binds_running_and_finished_costs_to_same_instance(tmp_path, 
     monkeypatch.setattr(server, "gpu_inventory", lambda: [selected])
     runtime = {"runtime_revision": cfg["model"]["runtime_revision"], "runtime_content_sha256": "d" * 64}
     monkeypatch.setattr(server, "inspect_runtime", lambda *_: runtime)
+    mapping = {"cuda_device_order": "PCI_BUS_ID", "cuda_visible_devices": "0",
+               "devices": [{"ordinal": 0, "index": "0", "uuid": selected["uuid"]}]}
+    probes = []
+
+    def verify(python, cards, environment):
+        probes.append((python, cards, environment.copy()))
+        return mapping
+
+    monkeypatch.setattr(server, "verify_cuda_devices", verify)
     original_is_file = Path.is_file
     monkeypatch.setattr(Path, "is_file", lambda path: True if str(path) == "/proc/self/stat" else original_is_file(path))
     monkeypatch.setattr(server, "_process_start", lambda pid: f"ticks-{pid}")
@@ -141,7 +183,13 @@ def test_supervisor_binds_running_and_finished_costs_to_same_instance(tmp_path, 
         def poll(self):
             return 0
 
-    monkeypatch.setattr(server.subprocess, "Popen", lambda *_, **__: Child())
+    launched = []
+
+    def popen(*args, **kwargs):
+        launched.append(kwargs["env"])
+        return Child()
+
+    monkeypatch.setattr(server.subprocess, "Popen", popen)
     snapshots = []
     original_write = server.write_json
 
@@ -165,7 +213,48 @@ def test_supervisor_binds_running_and_finished_costs_to_same_instance(tmp_path, 
     assert before["base_url"] == "http://127.0.0.1:8001/v1"
     assert before["server_start_ticks"] == "ticks-987654"
     assert before["processor_revision"] == cfg["model"]["processor_revision"]
-    assert json.loads((directory / "runtime-manifest.json").read_text())["runtime_content_sha256"] == "d" * 64
+    manifest = json.loads((directory / "runtime-manifest.json").read_text())
+    assert manifest["runtime_content_sha256"] == "d" * 64
+    assert manifest["cuda_mapping"] == mapping
+    assert len(probes) == 1
+    assert launched[0]["CUDA_VISIBLE_DEVICES"] == "0"
+    assert launched[0]["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert probes[0][2]["CUDA_VISIBLE_DEVICES"] == launched[0]["CUDA_VISIBLE_DEVICES"]
+
+
+@pytest.mark.parametrize("failure", ["mapping", "busy_after_probe", "index_changed"])
+def test_supervisor_never_launches_after_failed_gpu_identity_or_occupancy_check(tmp_path, monkeypatch, failure):
+    selected = card()
+    selected["uuid"] += "-" + tmp_path.name
+    monkeypatch.setattr(server, "inspect_runtime", lambda *_: {
+        "runtime_revision": config()["model"]["runtime_revision"], "runtime_content_sha256": "d" * 64})
+    original_is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: True if str(path) == "/proc/self/stat" else original_is_file(path))
+    inspections = 0
+
+    def inventory():
+        nonlocal inspections
+        inspections += 1
+        observed = dict(selected)
+        if inspections == 2 and failure == "busy_after_probe":
+            observed["processes"] = [{"pid": 123, "user": "other"}]
+        if inspections == 2 and failure == "index_changed":
+            observed["index"] = "1"
+        return [observed]
+
+    monkeypatch.setattr(server, "gpu_inventory", inventory)
+
+    def verify(*_):
+        if failure == "mapping":
+            raise ValueError("CUDA UUID 不匹配")
+        return {}
+
+    monkeypatch.setattr(server, "verify_cuda_devices", verify)
+    monkeypatch.setattr(server.subprocess, "Popen", lambda *_, **__: pytest.fail("核验未通过不能启动模型"))
+    with pytest.raises(ValueError):
+        server.serve(config(), sys.executable, [selected["uuid"]], tmp_path / "service", tmp_path,
+                     execute=True, inventory=[selected])
+    assert not (tmp_path / "service/service-state.json").exists()
 
 
 def test_pilot_uses_original_pts_and_never_pads_insufficient_sources(tmp_path, monkeypatch):

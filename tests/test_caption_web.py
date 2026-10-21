@@ -243,6 +243,57 @@ def test_http_csrf_fingerprint_conflict_and_export(batch):
             assert request(server, url)[0] in {400, 404}
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1:8766", "localhost:8766"])
+def test_caption_accepts_ssh_forwarded_port_with_same_origin_and_csrf(batch, host):
+    root, _, report, _ = batch
+    with running(root) as server:
+        assert server.server_port != 8766
+        headers = {"Host": host, "Origin": "http://" + host}
+        status, _, page = request(server, "/caption/", headers=headers)
+        assert status == 200 and b"<html" in page
+        assert request(server, "/caption/", "HEAD", headers=headers)[0] == 200
+        status, _, content = request(server, "/caption/api/batch", headers=headers)
+        assert status == 200
+        token = json.loads(content)["csrf_token"]
+        body = json.dumps(payload(report))
+        post_headers = {**headers, "Content-Type": "application/json"}
+        assert request(server, "/caption/api/review", "POST", body, post_headers)[0] == 403
+        post_headers["X-Caption-CSRF"] = token
+        assert request(server, "/caption/api/review", "POST", body, post_headers)[0] == 200
+        assert len(history(root, "one")) == 1
+
+
+@pytest.mark.parametrize("host", [
+    "elsewhere.example:8766", "0.0.0.0:8766", "127.0.0.2:8766", "[::1]:8766",
+    "user@localhost:8766", "user:password@127.0.0.1:8766", "localhost:8766/other",
+    "localhost:8766?query", "localhost:8766#fragment", "localhost:", "localhost:0",
+    "localhost:65536", "localhost:-1", "localhost:abc", "localhost:8766.evil.example",
+    "localhost.evil.example:8766", "127.0.0.1.evil.example:8766",
+])
+def test_caption_rejects_non_loopback_and_malformed_forwarded_hosts(batch, host):
+    root, _, _, _ = batch
+    with running(root) as server:
+        assert request(server, "/caption/api/batch", headers={"Host": host})[0] == 403
+
+
+@pytest.mark.parametrize("origin", [
+    "http://127.0.0.1:18866", "http://localhost:8766", "https://127.0.0.1:8766",
+    "http://127.0.0.1:8766/", "http://user@127.0.0.1:8766", "null", "",
+    "http://127.0.0.1:8766.evil.example", "http://127.0.0.1:8766 http://elsewhere.example",
+])
+def test_caption_forwarded_port_rejects_mismatched_or_malicious_origin(batch, origin):
+    root, _, report, _ = batch
+    with running(root) as server:
+        host = "127.0.0.1:8766"
+        status, _, content = request(server, "/caption/api/batch", headers={"Host": host})
+        assert status == 200
+        token = json.loads(content)["csrf_token"]
+        headers = {"Host": host, "Origin": origin, "Content-Type": "application/json", "X-Caption-CSRF": token}
+        assert request(server, "/caption/api/batch", headers=headers)[0] == 403
+        assert request(server, "/caption/api/review", "POST", json.dumps(payload(report)), headers)[0] == 403
+        assert history(root, "one") == []
+
+
 def test_report_paths_cannot_escape_caption_root(batch, tmp_path):
     root, _, report, _ = batch
     outside = tmp_path / "outside.json"

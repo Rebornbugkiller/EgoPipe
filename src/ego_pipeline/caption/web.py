@@ -123,10 +123,19 @@ def make_handler(root):
                 self.wfile.write(content)
 
         def check_origin(self):
-            host = self.headers.get("Host")
-            if host not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+            # SSH 本地端口可以与监听端口不同；只接受严格的 loopback authority。
+            hosts = self.headers.get_all("Host", [])
+            host = hosts[0] if len(hosts) == 1 else ""
+            if not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host):
                 raise PermissionError("仅允许通过本机地址访问 Caption 工作台")
-            if self.headers.get("Origin") not in (None, f"http://{host}"):
+            try:
+                port = urlsplit("http://" + host).port
+            except ValueError as exc:
+                raise PermissionError("本机地址端口无效") from exc
+            if port is not None and not 1 <= port <= 65535:
+                raise PermissionError("本机地址端口无效")
+            origins = self.headers.get_all("Origin", [])
+            if len(origins) > 1 or (origins and origins[0] != f"http://{host}"):
                 raise PermissionError("不接受其他页面发起的请求")
 
         def dispatch(self):
