@@ -16,9 +16,9 @@ from ..store import write_json
 from . import READABLE_SCHEMAS, SCHEMA, VERSION
 from .metrics import coordinate_frames, events_from_frames
 from .settings import validate
-from .vision import inspect_video
+from .vision import inspect_video, load_timestamp_map
 
-INPUT_PATHS = ("video_path", "hands_path", "calibration_path", "camera_path", "raw_hands_path")
+INPUT_PATHS = ("video_path", "hands_path", "calibration_path", "camera_path", "raw_hands_path", "timestamp_map_path")
 OPTIONAL_GEOMETRY_PATHS = ("camera_path", "raw_hands_path")
 
 
@@ -66,7 +66,7 @@ def collect(manifest):
     return rows
 
 
-def fingerprints(source, keys=("video_path", "hands_path", "calibration_path")):
+def fingerprints(source, keys=("video_path", "hands_path", "calibration_path", "timestamp_map_path")):
     return {key: {"path": source[key], "sha256": file_digest(source[key]),
                   "size_bytes": Path(source[key]).stat().st_size,
                   "mtime_ns": Path(source[key]).stat().st_mtime_ns}
@@ -135,7 +135,10 @@ def run(manifest, output, config=None, progress=None):
             report["source_fingerprints"] = {**before, **optional_before}
             report["recording_id"] = source.get("recording_id", before["video_path"]["sha256"])
             track = load_hand_track(source["hands_path"])
+            timestamp_map = load_timestamp_map(source, track)
             clip = source.get("clip")
+            if clip and timestamp_map is not None:
+                raise ValueError("clip 与回放时间映射不能同时声明")
             if clip:
                 if (not isinstance(clip, dict) or clip.get("coordinate_scope") != "independent_clip" or
                         type(clip.get("frame_start")) is not int or clip["frame_start"] < 0 or
@@ -148,7 +151,7 @@ def run(manifest, output, config=None, progress=None):
             offset = clip["frame_start"] if clip else 0
             breaks = source.get("break_frames", [])
             frames = coordinate_frames(track, cfg, offset, breaks)
-            image = inspect_video(source, track, frames, cfg)
+            image = inspect_video(source, track, frames, cfg, timestamp_map)
             report["vision"] = image
             if image["timeline_status"] == "aligned" and image["detected_break_frames"]:
                 revised = coordinate_frames(track, cfg, offset, sorted(set(breaks + image["detected_break_frames"])))
@@ -166,6 +169,10 @@ def run(manifest, output, config=None, progress=None):
                     frame["image_status"] = "timeline_unavailable"
             if clip:
                 frames[-1]["end_s"] = clip["end_s"]
+            if timestamp_map is not None:
+                for i, frame in enumerate(frames):
+                    frame["source_frame_index"] = int(timestamp_map["source_frame_indices"][i])
+                    frame["video_timestamp_s"] = float(timestamp_map["preview_timestamps_s"][i])
             from .geometry_view import enrich_frames
 
             geometry_source = dict(source)

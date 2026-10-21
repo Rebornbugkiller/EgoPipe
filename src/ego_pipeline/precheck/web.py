@@ -12,7 +12,7 @@ import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import ROUTES
 from .policy import evaluate_policy, reviewable
@@ -251,12 +251,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def dispatch(self):
         self.check_origin()
         url = urlsplit(self.path)
+        if (url.path in {"/hand-qc/", "/hand-qc/review"} and self.command in {"GET", "HEAD"}
+                and self.headers.get("Sec-Fetch-Dest") == "document"):
+            # 旧书签进入统一外壳；同源 iframe 和旧 HTTP 客户端继续使用原接口。
+            params = parse_qs(url.query)
+            query = {"qc_view": "review" if url.path.endswith("/review") else "tasks"}
+            if params.get("run"):
+                query["run"] = params["run"][0]
+            self.send_headers(302, "text/plain", 0, {"Location": "/?" + urlencode(query) + "#hand-qc"})
+            return
         if url.path == "/hand-qc":
             self.send_headers(302, "text/plain", 0, {"Location": "/hand-qc/"})
             return
         if url.path.startswith("/hand-qc/"):
             if self.server.hand_qc_handler is None:
-                if url.path == "/hand-qc/" and self.command in {"GET", "HEAD"}:
+                if url.path in {"/hand-qc/", "/hand-qc/review"} and self.command in {"GET", "HEAD"}:
                     return self.empty_module("手部标注质检", "--hand-qc-dir", "hand-qc-results")
                 raise WebError(404, "尚未配置手部标注质检目录")
             # 同一监听端口、同一 HTTP 请求；复用模块处理器，不创建第二个服务或转发端口。
@@ -412,6 +421,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
 
 CAPTION_SHELL_SCRIPT = """
+const hasInitialCaptionRun = location.hash === '#caption' && !new URLSearchParams(location.search).has('qc_view');
 function showCaptionModule() {
   const caption = location.hash === '#caption';
   document.getElementById('caption-view').hidden = !caption;
@@ -434,7 +444,7 @@ function showCaptionModule() {
     if (!frame.getAttribute('src')) {
       const params = new URLSearchParams(location.search);
       const target = new URL('/caption/', location.origin);
-      if (params.has('run')) target.searchParams.set('run', params.get('run'));
+      if (params.has('run') && hasInitialCaptionRun) target.searchParams.set('run', params.get('run'));
       frame.src = target.pathname + target.search;
     }
   } else if (frame.contentWindow) {

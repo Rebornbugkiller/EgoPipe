@@ -146,25 +146,32 @@
   </style>
   <link rel="stylesheet" href="/hand-qc/static/dashboard.css" />
   <nav>
-    <a href="/">← 质检工作台</a> ·
+    <a href="/">← 批次与质检任务</a> ·
+    <a href="/hand-qc/review">查看最近标注</a> ·
     <a id="evaluationLink" href="/">查看本批次评估</a>
   </nav>
   <h1>标注可视化与质量看板</h1>
   <p>
     视频、3D 与指标共用原始时间轴。指标提供复核线索，不直接代表标注精度。
   </p>
-  <div class="row">
+  <div id="sourceControls" class="row">
     <select id="source"></select
     ><a id="exportReviews" href="/api/export" target="_blank">导出复核 JSONL</a>
   </div>
   <p id="notice" role="status"></p>
+  <p id="batchUnavailable" class="panel" hidden>
+    所选批次未能加载，可能已被清理或尚未挂载。
+    <a href="/hand-qc/">选择已有批次</a>，或
+    <a href="/hand-qc/review">查看最近标注</a>。
+  </p>
+  <div id="annotationContent">
   <section class="quad-grid" aria-label="同步标注视图">
     <div class="view-card"><h2>原视频 <small>同一原帧，无骨架</small></h2>
       <div class="original-stage"><canvas id="originalFrame" aria-label="原视频同步画面"></canvas></div>
     </div>
     <div class="view-card"><h2>骨架叠加 <small><span class="left-color">左手</span> · <span class="right-color">右手</span> · 虚线为补全</small></h2>
       <div id="stage">
-        <video id="video" controls preload="metadata" playsinline></video><img id="still" alt="按原始时间戳解码的精确帧" /><canvas id="overlay"></canvas>
+        <video id="video" controls preload="auto" playsinline></video><img id="still" alt="按原始时间戳解码的精确帧" /><canvas id="overlay"></canvas>
       </div>
     </div>
     <div class="view-card"><h2>3D 双手 <small>分别腕部居中，保留相机朝向</small></h2>
@@ -308,6 +315,7 @@
       </div>
     </aside>
   </main>
+  </div>
   <script>
     const $ = (id) => document.getElementById(id),
       video = $("video"),
@@ -411,7 +419,7 @@
       $(id).append(item);
     }
     function origin() {
-      return report?.vision?.video?.first_pts_s || 0;
+      return report?.vision?.timestamp_mapping?.source_to_media_offset_s || 0;
     }
     function timeNow() {
       return video.currentTime + origin();
@@ -519,6 +527,7 @@
       "seeked",
       run(() => sync(timeNow())),
     );
+    video.addEventListener("ended", run(() => sync(timeNow())));
     video.addEventListener("play", () => {
       seekRequest++;
       pinnedFrame = null;
@@ -543,7 +552,7 @@
       video.pause();
       stopAt = null;
       pinnedFrame = row;
-      video.currentTime = row.timestamp_s - origin();
+      video.currentTime = row.video_timestamp_s ?? row.timestamp_s - origin();
       $("jumpTime").value = row.timestamp_s.toFixed(4);
       $("still").style.display = "none";
       $("still").onload = () => {
@@ -872,14 +881,24 @@
     };
     run(async () => {
       try {
+        batch = await api("/api/batch");
+      } catch (error) {
+        $("batchUnavailable").hidden = false;
+        $("annotationContent").hidden = true;
+        $("sourceControls").hidden = true;
+        text("notice", activeRun ? `批次 ${activeRun} 未能加载。` : "还没有可显示的标注批次。");
+        return;
+      }
+      try {
         const module = await import("/hand-qc/static/dashboard.js");
         dashboard = await module.createDashboard({api, scoped, getState: () => ({batch, report, frames, current}),
           seekFrame, selectSource: async (sid) => { $("source").value = sid; await selectSource(); }});
       } catch (error) { text("sceneStatus", `3D 视图未加载：${error.message}。仍可查看视频和复核。`); }
       // 同步控制紧邻四区，原有人工复核区留在下方。
       $("geometryDashboard").before($("play").closest(".panel"));
-      batch = await api("/api/batch");
       activeRun = batch.run_id;
+      if (parent !== window) parent.postMessage({type: "qc-context", view: "review", run: activeRun,
+                                               sources: batch.sources.length}, location.origin);
       history.replaceState(
         null,
         "",

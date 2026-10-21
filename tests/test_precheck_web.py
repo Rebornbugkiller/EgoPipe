@@ -145,6 +145,7 @@ def test_empty_workspace_starts_without_creating_module_directories(tmp_path, mo
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         assert b"if (false && !location.hash)" in request(server, "/app.js")[2]
         for path, label, flag in (("/hand-qc/", "手部标注质检", "--hand-qc-dir"),
+                                  ("/hand-qc/review", "手部标注质检", "--hand-qc-dir"),
                                   ("/caption/", "Caption", "--caption-dir")):
             status, headers, body = request(server, path)
             assert status == 200 and label in body.decode() and flag in body.decode()
@@ -179,6 +180,23 @@ def test_empty_workspace_cli_and_explicit_bad_precheck_directory(tmp_path, monke
     with pytest.raises(ValueError):
         ReviewServer(broken, port=0)
     assert not (broken / "hand-qc").exists()
+
+
+def test_hand_visualization_bookmarks_enter_shell_without_redirecting_iframe():
+    from urllib.parse import parse_qs, urlsplit
+
+    with running(None) as server:
+        for path, view in (("/hand-qc/review", "review"), ("/hand-qc/", "tasks")):
+            status, headers, _ = request(server, path + "?run=saved-run&ignored=discarded",
+                                         headers={"Sec-Fetch-Dest": "document"})
+            assert status == 302
+            target = urlsplit(headers["Location"])
+            assert target.path == "/" and target.fragment == "hand-qc"
+            assert parse_qs(target.query) == {"run": ["saved-run"], "qc_view": [view]}
+            status, headers, page = request(server, path + "?run=saved-run",
+                                            headers={"Sec-Fetch-Dest": "iframe"})
+            assert status == 200 and "尚未配置" in page.decode()
+            assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
 
 
 def test_video_stream_supports_seek_and_head(batch):

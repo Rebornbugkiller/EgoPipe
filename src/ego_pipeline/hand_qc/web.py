@@ -274,23 +274,24 @@ def make_handler(root):
             import sqlite3
 
             with sqlite3.connect(snapshot / "frames.sqlite") as db:
-                row = db.execute("SELECT timestamp_s FROM frames WHERE source_id=? AND frame_index=?",
+                row = db.execute("SELECT timestamp_s,payload FROM frames WHERE source_id=? AND frame_index=?",
                                  (report["source_id"], index)).fetchone()
             if row is None or report.get("vision", {}).get("timeline_status") != "aligned":
                 raise ValueError("没有可精确对齐的帧")
+            timestamp = json.loads(row[1]).get("video_timestamp_s", row[0])
             with av.open(str(path)) as container:
                 stream = container.streams.video[0]
-                container.seek(int(row[0] / stream.time_base), stream=stream, backward=True)
+                container.seek(int(timestamp / stream.time_base), stream=stream, backward=True)
                 for frame in container.decode(stream):
                     if frame.pts is None:
                         continue
                     t = float(frame.pts * frame.time_base)
-                    if abs(t - row[0]) <= 1e-6:
+                    if abs(t - timestamp) <= 1e-6:
                         image = io.BytesIO()
                         frame.to_image().save(image, format="JPEG", quality=90)
                         self.send(200, image.getvalue(), "image/jpeg")
                         return
-                    if t > row[0] + 1e-6:
+                    if t > timestamp + 1e-6:
                         break
             raise ValueError("无法按 PTS 解码指定帧")
 

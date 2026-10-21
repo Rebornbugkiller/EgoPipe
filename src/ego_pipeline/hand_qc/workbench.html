@@ -339,12 +339,13 @@
       <header>
         <div>
           <div class="eyebrow">EGO DATA PIPELINE / HANDPOSE</div>
-          <h1>手部标注质检工作台</h1>
+          <h1>手部标注 · 可视化与质检</h1>
           <p class="muted">自动找线索，逐段看证据，再用人工结果检验规则。</p>
         </div>
         <span class="badge">本地工作台 · 源文件只读</span>
       </header>
       <nav>
+        <a id="visualizationLink" href="/hand-qc/review">标注可视化</a>
         <a href="#newTask">新建质检</a><a href="#batches">历史批次</a
         ><a href="#evaluation">效果评估</a>
       </nav>
@@ -409,6 +410,7 @@
               /></label>
               <label class="field">相机轨迹路径<input id="cameraPath" placeholder="/data/recording/camera.npz（可选，用于世界轨迹）" /></label>
               <label class="field">原始手部对照路径<input id="rawHandsPath" placeholder="/data/recording/hands_raw.npz（可选，与待检版本分开统计）" /></label>
+              <label class="field">片段时间映射<input id="timestampMapPath" placeholder="可选；抽出的回放片段使用对应的时间映射 NPZ" /></label>
               <label class="field"
                 >数据分组<select id="split">
                   <option value="unassigned">未分组</option>
@@ -426,7 +428,7 @@
               /></label>
               <p class="hint">
                 每行包含 id、video_path、hands_path；可附带
-                calibration_path、camera_path、raw_hands_path、recording_id、split
+                calibration_path、camera_path、raw_hands_path、timestamp_map_path、recording_id、split
                 和虚拟片段信息。相对路径按清单所在目录解析。
               </p>
             </div>
@@ -633,7 +635,7 @@
         if (job.error) box.append(el("p", job.error, "notice"));
         if (job.run_id) {
           const actions = el("div", undefined, "row");
-          actions.append(link("进入人工复核 →", reviewUrl(job.run_id)));
+          actions.append(link("查看骨架与 3D →", reviewUrl(job.run_id)));
           if (job.result) {
             const button = el("button", "查看评估", "secondary");
             button.onclick = () => {
@@ -664,7 +666,7 @@
             el("td", sec(batch.elapsed_s)),
           );
           const actions = el("td");
-          actions.append(link("查看与复核 →", reviewUrl(batch.run_id)));
+          actions.append(link("查看骨架与 3D →", reviewUrl(batch.run_id)));
           row.append(actions);
           tbody.append(row);
         }
@@ -679,6 +681,11 @@
         if (state.batches.some((b) => b.run_id === old))
           $("evalRun").value = old;
         selectedRun = $("evalRun").value;
+        $("visualizationLink").href = QC_BASE + reviewUrl(selectedRun || "");
+        if (selectedRun && parent !== window) {
+          parent.postMessage({type: "qc-context", view: "tasks", run: selectedRun,
+                              sources: state.batches.find(b => b.run_id === selectedRun).sources}, location.origin);
+        }
       }
       function renderEvaluation(job) {
         const box = $("evaluationResult");
@@ -901,6 +908,7 @@
                 source.calibration_path = $("calibrationPath").value.trim();
               if ($("cameraPath").value.trim()) source.camera_path = $("cameraPath").value.trim();
               if ($("rawHandsPath").value.trim()) source.raw_hands_path = $("rawHandsPath").value.trim();
+              if ($("timestampMapPath").value.trim()) source.timestamp_map_path = $("timestampMapPath").value.trim();
               if ($("recordingId").value.trim())
                 source.recording_id = $("recordingId").value.trim();
               body.sources = [source];

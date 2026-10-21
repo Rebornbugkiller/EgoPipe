@@ -15,6 +15,33 @@ def hand_size(points):
     return max(float(np.linalg.norm(points[9] - points[0])), 1e-6)
 
 
+def load_timestamp_map(source, track):
+    """显式关联原视频 PTS 与抽出的回放片段；不改标注时间戳。"""
+    if not source.get("timestamp_map_path"):
+        return None
+    with np.load(source["timestamp_map_path"], allow_pickle=False) as data:
+        names = ("source_timestamps_s", "preview_timestamps_s", "source_frame_indices")
+        if not set(names) <= set(data.files):
+            raise ValueError("时间映射缺少源时间、回放时间或源帧号")
+        result = {name: np.asarray(data[name]) for name in names}
+    n = len(track.timestamps_s)
+    if not n or any(value.shape != (n,) for value in result.values()):
+        raise ValueError("时间映射帧数与标注不一致")
+    for name in names[:2]:
+        values = result[name]
+        if values.dtype.kind not in "fi" or not np.isfinite(values).all() or np.any(np.diff(values) <= 0):
+            raise ValueError("时间映射必须为有限且严格递增的时间戳")
+    if not np.array_equal(result["source_timestamps_s"], track.timestamps_s):
+        raise ValueError("时间映射的源 PTS 与标注不一致")
+    indices = result["source_frame_indices"]
+    if indices.dtype.kind not in "iu" or np.any(indices < 0) or np.any(indices[1:] <= indices[:-1]):
+        raise ValueError("时间映射的源帧号必须为递增非负整数")
+    offsets = result["source_timestamps_s"] - result["preview_timestamps_s"]
+    if np.max(np.abs(offsets - offsets[0])) > 2e-6:
+        raise ValueError("回放片段必须保持原视频的帧间时间差")
+    return result
+
+
 def project(xyz, projection):
     if not np.isfinite(xyz).all() or np.any(xyz[:, 2] <= 0):
         return None
@@ -70,7 +97,7 @@ def flow_compare(old, row, a, b, cfg, cv2):
             metric(hand, "freeze_motion", np.median(np.linalg.norm(observed[good], axis=1)) / scale)
 
 
-def inspect_video(source, track, rows, cfg):
+def inspect_video(source, track, rows, cfg, timestamp_map=None):
     started = time.monotonic()
     result = {"aligned_frames": 0, "image_frames": 0, "flow_pairs": 0,
               "errors": [], "detected_break_frames": [], "projection": {"enabled": False},
@@ -87,7 +114,13 @@ def inspect_video(source, track, rows, cfg):
         except Exception as exc:
             result["errors"].append(f"optical_flow_unavailable: {type(exc).__name__}: {exc}")
         previous = None
-        offset = rows[0]["source_frame_index"]
+        offset = 0 if timestamp_map is not None else rows[0]["source_frame_index"]
+        if timestamp_map is not None:
+            result["timestamp_mapping"] = {
+                "source_to_media_offset_s": float(timestamp_map["source_timestamps_s"][0] -
+                                                  timestamp_map["preview_timestamps_s"][0]),
+                "kind": "explicit_source_preview_pts",
+            }
         count = 0
         with av.open(source["video_path"]) as container:
             stream = container.streams.video[0]
@@ -107,7 +140,8 @@ def inspect_video(source, track, rows, cfg):
                 if frame.pts is None or frame.time_base is None:
                     raise ValueError("视频缺少真实 PTS")
                 t = float(frame.pts * frame.time_base)
-                if abs(t - row["timestamp_s"]) > 1e-6:
+                expected = row["timestamp_s"] if timestamp_map is None else timestamp_map["preview_timestamps_s"][i]
+                if abs(t - expected) > 1e-6:
                     raise ValueError(f"时间轴不匹配：源帧 {source_index}")
                 if frame.width != metadata["width"] or frame.height != metadata["height"]:
                     raise ValueError("视频分辨率中途变化")

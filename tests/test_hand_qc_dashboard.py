@@ -1,11 +1,55 @@
 """Browser-independent checks for frontend values and histogram drill-through boundaries."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+
+def test_review_playback_and_seeking_keep_nonzero_source_pts():
+    if not shutil.which("node"):
+        pytest.skip("Node.js unavailable")
+    ui = Path(__file__).resolve().parents[1] / "src/ego_pipeline/hand_qc/ui.html"
+    source = ui.read_text()
+    origin = re.search(r"    function origin\(\) \{.*?\n    \}", source, re.S)[0]
+    clock = re.search(r"    function timeNow\(\) \{.*?\n    \}", source, re.S)[0]
+    tick = re.search(r"    function tick\(_, metadata\) \{.*?\n    \}", source, re.S)[0]
+    seek = source[source.index("    async function seekFrame("):source.index("    async function step(")]
+    script = r"""
+      const vm = require('node:vm');
+      const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      const frame = {frame_index: 3, timestamp_s: 1558.0398166667};
+      const nodes = new Map(['jumpTime','still','stage'].map(id => [id,
+        {style:{},scrollIntoView(){}}]));
+      const samples = [], decoded = [];
+      const context = {video:{currentTime:1558.00645,pause(){this.paused=true},
+        requestVideoFrameCallback(callback){this.callback=callback}},
+        report:{source_id:'real-source',vision:{video:{first_pts_s:1557.9897666667}}},
+        $:id=>nodes.get(id),sync:t=>samples.push(t),run:fn=>fn,
+        api:async()=>frame,draw:row=>decoded.push(row),scoped:url=>url,loadWindow:async()=>{}};
+      vm.createContext(context);
+      vm.runInContext('let seekRequest=0,generation=0,pinnedFrame,stopAt;\n'+input,context);
+      if(vm.runInContext('timeNow()',context)!==1558.00645)throw Error('playback PTS shifted');
+      vm.runInContext('tick(0,{mediaTime:1558.0231333333})',context);
+      if(samples[0]!==1558.0231333333)throw Error('frame callback PTS shifted');
+      (async()=>{
+        await vm.runInContext('seekFrame({index:3})',context);
+        if(context.video.currentTime!==frame.timestamp_s)throw Error('seek PTS shifted');
+        if(!context.video.paused||decoded[0]!==frame)throw Error('exact frame lost');
+        if(!nodes.get('still').src.includes('frame=3'))throw Error('wrong decoded frame');
+        context.report.vision.timestamp_mapping={source_to_media_offset_s:1557.9897666667};
+        context.video.currentTime=.05;
+        if(Math.abs(vm.runInContext('timeNow()',context)-1558.0397666667)>1e-9)throw Error('mapped playback PTS');
+        frame.video_timestamp_s=.05005;
+        await vm.runInContext('seekFrame({index:3})',context);
+        if(context.video.currentTime!==frame.video_timestamp_s)throw Error('mapped seek PTS');
+      })().catch(error=>{console.error(error);process.exitCode=1});
+    """
+    subprocess.run(["node", "-e", script], input=json.dumps(origin + clock + tick + seek),
+                   check=True, capture_output=True, text=True)
 
 
 def test_dashboard_matches_histogram_boundaries_and_missing_values():

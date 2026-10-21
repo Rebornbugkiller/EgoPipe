@@ -20,6 +20,53 @@ from ego_pipeline.hand_qc.workbench import Workbench
 from ego_pipeline.precheck.web import ReviewServer
 
 
+@pytest.mark.parametrize("vfr", [False, True])
+def test_preview_mapping_preserves_source_pts_and_decodes_the_selected_media_frame(tmp_path, vfr):
+    manifest, source, hands = dataset(tmp_path / "input", n=6, vfr=vfr)
+    media_times = hands.timestamps_s.copy()
+    hands.timestamps_s = media_times + 100
+    save_hand_track(source["hands_path"], hands)
+    source["timestamp_map_path"] = str(tmp_path / "input/map.npz")
+    np.savez(source["timestamp_map_path"], source_timestamps_s=hands.timestamps_s,
+             preview_timestamps_s=media_times, source_frame_indices=np.arange(1000, 1006))
+    manifest.write_text(json.dumps(source) + "\n")
+    before = {k: file_digest(v) for k, v in source.items() if k.endswith("_path")}
+    result = run(manifest, tmp_path / "out")
+    assert result["statuses"] == {"complete": 1}
+    snapshot, reports = open_run(tmp_path / "out")
+    assert reports["sample"]["vision"]["timestamp_mapping"]["source_to_media_offset_s"] == 100
+    with http_api(tmp_path / "out") as (base, get):
+        row = get("/api/frame", id="sample", frame=3)
+        assert row["timestamp_s"] == hands.timestamps_s[3]
+        assert row["video_timestamp_s"] == media_times[3]
+        assert row["source_frame_index"] == 1003
+        with urllib.request.urlopen(base + "/api/still?id=sample&frame=3") as response:
+            assert response.read().startswith(b'\xff\xd8')
+    assert before == {k: file_digest(v) for k, v in source.items() if k.endswith("_path")}
+    assert exact_frame(snapshot, "sample", index=3)["geometry"]["distances"]["left_right"] is not None
+
+
+@pytest.mark.parametrize("invalid", ["source_pts", "media_pts", "frame_index", "rate"])
+def test_invalid_preview_mapping_does_not_create_aligned_evidence(tmp_path, invalid):
+    manifest, source, hands = dataset(tmp_path / "input", n=6)
+    mapping = {"source_timestamps_s": hands.timestamps_s.copy(),
+               "preview_timestamps_s": hands.timestamps_s.copy(), "source_frame_indices": np.arange(6)}
+    if invalid == "source_pts":
+        mapping["source_timestamps_s"] += 1
+    elif invalid == "media_pts":
+        mapping["preview_timestamps_s"][2] = np.nan
+    elif invalid == "frame_index":
+        mapping["source_frame_indices"][2] = -1
+    else:
+        mapping["preview_timestamps_s"] *= 2
+    source["timestamp_map_path"] = str(tmp_path / "input/map.npz")
+    np.savez(source["timestamp_map_path"], **mapping)
+    manifest.write_text(json.dumps(source) + "\n")
+    assert run(manifest, tmp_path / "out")["statuses"] == {"failed": 1}
+    _, reports = open_run(tmp_path / "out")
+    assert reports["sample"]["events"] == []
+
+
 def geometry_dataset(tmp_path):
     manifest, source, hands = dataset(tmp_path)
     hands.scale_id = "shared-metric"

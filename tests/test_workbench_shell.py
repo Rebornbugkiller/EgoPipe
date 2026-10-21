@@ -37,6 +37,7 @@ for (const id of ['hand-qc-frame','caption-frame']) {
 let currentHash = input.hash || '', fail = input.fail || false, releaseFirst;
 const listeners = {};
 const location = {origin:'http://localhost:8766',search:input.search||'',
+  get href(){return this.origin+'/'+this.search+currentHash},
   get hash(){return currentHash},
   set hash(value){const next=value.startsWith('#')?value:'#'+value;
     if(next!==currentHash){currentHash=next;queueMicrotask(()=>{
@@ -52,6 +53,7 @@ const response = () => ({ok:!fail,status:fail?500:200,
   json:async()=>fail?{error:'预检批次请求失败'}:batch});
 let firstRequest = true;
 const context = {document,location,URLSearchParams,URL,console,setTimeout,clearTimeout,queueMicrotask,
+  history:{replaceState(_state,_unused,target){const url=new URL(target,location.origin);location.search=url.search;}},
   window:{addEventListener(type,fn){(listeners[type]??=[]).push(fn)}},
   fetch:async()=>{
     if(input.deferFirst&&firstRequest){firstRequest=false;await new Promise(resolve=>{releaseFirst=resolve});}
@@ -69,7 +71,14 @@ const settle = async()=>{await new Promise(resolve=>setImmediate(resolve));await
   if(input.switchModules){
     for(const hash of ['#hand-qc','#precheck','#caption']){location.hash=hash;await settle();}
   }
+  if(input.message){
+    const event={data:input.message,origin:input.foreignOrigin?'https://elsewhere.example':location.origin,
+      source:input.foreignSource?{}:get('hand-qc-frame').contentWindow};
+    for(const fn of listeners.message||[])fn(event);
+  }
   console.log(JSON.stringify({hash:location.hash,batchName:get('batch-name').textContent,
+    search:location.search,
+    batchDate:get('batch-date').textContent,
     batchTitle:get('batch-name').title||'',refreshDisabled:get('refresh').disabled,
     captionVisible:!get('caption-view').hidden,handVisible:!get('hand-qc-view').hidden,
     precheckVisible:!get('precheck-view').hidden,captionSrc:get('caption-frame').src||null,
@@ -156,3 +165,48 @@ def test_module_switching_pauses_media_without_reloading_iframe_or_losing_drafts
     assert result["captionStateRetained"]
     assert result["captionPause"] and result["handPause"]
     assert result["draft"] == "尚未保存的人工说明"
+
+
+@pytest.mark.parametrize("search,expected", [
+    ("", "/hand-qc/review"),
+    ("?run=saved-run&qc_view=review", "/hand-qc/review?run=saved-run"),
+    ("?run=saved-run&qc_view=tasks", "/hand-qc/?run=saved-run"),
+    ("?run=saved-run&qc_tab=evaluation", "/hand-qc/?run=saved-run#evaluation"),
+])
+def test_hand_module_opens_visualization_and_keeps_task_links(search, expected):
+    result = run_shell(defaultModule="hand-qc", search=search)
+    assert result["handVisible"] and result["handSrc"] == expected
+
+
+@pytest.mark.parametrize("options,accepted", [
+    ({}, True), ({"foreignOrigin": True}, False), ({"foreignSource": True}, False),
+])
+def test_selected_hand_batch_updates_shareable_shell_link_only_from_its_frame(options, accepted):
+    result = run_shell(defaultModule="hand-qc", message={"type": "qc-context", "view": "review",
+                                                        "run": "selected-run"}, **options)
+    assert ("run=selected-run" in result["search"]) is accepted
+    assert result["handVisible"] and result["draft"] == "尚未保存的人工说明"
+
+
+def test_review_context_drops_stale_evaluation_tab_and_ignores_hidden_or_invalid_messages():
+    message = {"type": "qc-context", "view": "review", "run": "selected-run"}
+    result = run_shell(defaultModule="hand-qc", search="?qc_tab=evaluation", message=message)
+    assert "qc_tab" not in result["search"] and "qc_view=review" in result["search"]
+    assert run_shell(defaultModule="caption", message=message)["search"] == ""
+    assert run_shell(defaultModule="hand-qc", message={**message, "run": "../outside"})["search"] == ""
+
+
+def test_hand_and_caption_run_ids_do_not_cross_modules():
+    hand = run_shell(defaultModule="hand-qc", search="?run=hand-run&qc_view=review", switchModules=True)
+    assert hand["handSrc"] == "/hand-qc/review?run=hand-run"
+    assert hand["captionSrc"] == "/caption/"
+    caption = run_shell(defaultModule="caption", search="?run=caption-run", switchModules=True)
+    assert caption["captionSrc"] == "/caption/?run=caption-run"
+    assert caption["handSrc"] == "/hand-qc/review"
+
+
+def test_hand_sidebar_shows_the_loaded_annotation_batch_instead_of_empty_precheck():
+    result = run_shell(defaultModule="hand-qc", message={"type": "qc-context", "view": "review",
+                                                        "run": "selected-run", "sources": 20})
+    assert result["batchName"] == "手部标注" and result["batchDate"] == "20 段视频"
+    assert result["batchTitle"] == "selected-run"

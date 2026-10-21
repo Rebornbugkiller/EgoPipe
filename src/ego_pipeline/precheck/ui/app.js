@@ -118,6 +118,22 @@ function workbenchDefaultModule() {
   const value = document.body.dataset.defaultModule;
   return ["precheck", "hand-qc", "caption"].includes(value) ? value : "precheck";
 }
+let handBatchContext = null;
+function renderBatchContext() {
+  if (location.hash === "#hand-qc") {
+    $("batch-name").textContent = "手部标注";
+    $("batch-name").title = handBatchContext?.run || "手部标注可视化与质检";
+    $("batch-date").textContent = handBatchContext ? `${handBatchContext.sources} 段视频` : "在右侧选择标注批次";
+    $("rule-version").textContent = handBatchContext ? `批次 · ${handBatchContext.run}` : "源视频与标注只读";
+  } else if (state.batch) {
+    const b = state.batch;
+    $("batch-name").textContent = b.name;
+    $("batch-name").title = b.name;
+    $("batch-date").textContent = b.rows.length
+      ? date(b.rows.reduce((latest, r) => Math.max(latest, r.created_at), 0)) : "空批次";
+    $("rule-version").textContent = `规则 · ${b.rules_revision}`;
+  }
+}
 const esc = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -225,12 +241,7 @@ function rememberDraft() {
 function renderOverview() {
   const b = state.batch;
   if (!b) return;
-  $("batch-name").textContent = b.name;
-  $("batch-name").title = b.name;
-  $("batch-date").textContent = b.rows.length
-    ? date(b.rows.reduce((latest, r) => Math.max(latest, r.created_at), 0))
-    : "空批次";
-  $("rule-version").textContent = `规则 · ${b.rules_revision}`;
+  renderBatchContext();
   $("mode-badge").textContent =
     b.mode === "report" ? "仅报告模式" : "准入清单模式";
   $("mode-note").textContent = b.notice || (
@@ -860,6 +871,8 @@ $("export").addEventListener("click", () => {
 $("help").addEventListener("click", () => $("help-dialog").showModal());
 $("close-help").addEventListener("click", () => $("help-dialog").close());
 const initialQuery = new URLSearchParams(location.search);
+const hasInitialHandRun = initialQuery.has("qc_view") || location.hash === "#hand-qc" ||
+  (!location.hash && workbenchDefaultModule() !== "caption");
 if (!location.hash && (initialQuery.has("run") || initialQuery.has("qc_view"))) {
   location.hash = initialQuery.has("qc_view") || workbenchDefaultModule() !== "caption" ? "hand-qc" : "caption";
 } else if (!location.hash && workbenchDefaultModule() !== "precheck") {
@@ -869,9 +882,10 @@ refresh();
 
 function showModule() {
   const hand = location.hash === "#hand-qc";
+  renderBatchContext();
   $("precheck-view").hidden = hand;
   $("hand-qc-view").hidden = !hand;
-  $("module-title").textContent = hand ? "手部标注质检" : "视频质检";
+  $("module-title").textContent = hand ? "手部标注" : "视频质检";
   $("nav-hand-qc").classList.toggle("active", hand);
   $("nav-all").classList.toggle("active", !hand && state.status !== "review");
   $("nav-review").classList.toggle(
@@ -888,8 +902,9 @@ function showModule() {
       .querySelectorAll("#precheck-view video")
       .forEach((video) => video.pause());
     if (!frame.getAttribute("src")) {
-      const target = new URL(initialQuery.get("qc_view") === "review" ? "/hand-qc/review" : "/hand-qc/", location.origin);
-      if (initialQuery.has("run")) target.searchParams.set("run", initialQuery.get("run"));
+      const tasks = initialQuery.get("qc_view") === "tasks" || initialQuery.get("qc_tab") === "evaluation";
+      const target = new URL(tasks ? "/hand-qc/" : "/hand-qc/review", location.origin);
+      if (initialQuery.has("run") && hasInitialHandRun) target.searchParams.set("run", initialQuery.get("run"));
       if (initialQuery.get("qc_tab") === "evaluation") target.hash = "evaluation";
       frame.src = target.pathname + target.search + target.hash;
     }
@@ -904,4 +919,20 @@ $("module-precheck").onclick = () => {
   location.hash = "precheck";
 };
 window.addEventListener("hashchange", showModule);
+window.addEventListener("message", (event) => {
+  const frame = $("hand-qc-frame");
+  if (event.origin !== location.origin || event.source !== frame.contentWindow ||
+      event.data?.type !== "qc-context" || !["review", "tasks"].includes(event.data.view) ||
+      !/^[A-Za-z0-9-]+$/.test(event.data.run || "")) return;
+  if (location.hash !== "#hand-qc") return;
+  if (Number.isSafeInteger(event.data.sources) && event.data.sources >= 0) {
+    handBatchContext = {run: event.data.run, sources: event.data.sources};
+    renderBatchContext();
+  }
+  const target = new URL(location.href);
+  target.searchParams.set("run", event.data.run);
+  target.searchParams.set("qc_view", event.data.view);
+  if (event.data.view === "review") target.searchParams.delete("qc_tab");
+  history.replaceState(null, "", target.pathname + target.search + target.hash);
+});
 showModule();
