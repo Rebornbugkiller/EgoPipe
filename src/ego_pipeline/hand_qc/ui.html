@@ -129,6 +129,30 @@
       gap: 8px;
       flex-wrap: wrap;
     }
+    #sourceControls {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      align-items: center;
+      padding: 12px;
+      margin: 12px 0;
+      background: #18231d;
+      color: #e2e9e6;
+      border: 1px solid #3d5147;
+      border-radius: 8px;
+      box-shadow: 0 3px 10px #0003;
+    }
+    .source-buttons { display: flex; align-items: center; gap: 8px; }
+    #sourcePosition { min-width: 82px; padding: 4px; text-align: center; white-space: nowrap; color: #e2e9e6; }
+    #sourceControls .source-picker { flex: 1; min-width: 0; margin: 0; }
+    #source { width: 100%; min-width: 0; text-overflow: ellipsis; }
+    #nextSource { background: #087f72; color: #fff; border-color: #087f72; }
+    #sourceControls button:disabled { opacity: .4; cursor: default; }
+    #exportReviews { font-size: 13px; white-space: nowrap; }
+    @media (max-width: 650px) {
+      #sourceControls .source-picker { flex-basis: 100%; }
+      .source-buttons { width: 100%; justify-content: space-between; }
+    }
     #issues li {
       margin: 8px;
     }
@@ -154,9 +178,14 @@
   <p>
     视频、3D 与指标共用原始时间轴。指标提供复核线索，不直接代表标注精度。
   </p>
-  <div id="sourceControls" class="row">
-    <select id="source"></select
-    ><a id="exportReviews" href="/api/export" target="_blank">导出复核 JSONL</a>
+  <div id="sourceControls" class="row" aria-label="视频切换">
+    <div class="source-buttons" role="group" aria-label="切换视频">
+      <button id="prevSource" disabled>← 上一条视频</button>
+      <strong id="sourcePosition" role="status" aria-live="polite">第 0 / 0 条</strong>
+      <button id="nextSource" disabled>下一条视频 →</button>
+    </div>
+    <label class="source-picker"><select id="source" aria-label="选择视频" disabled></select></label>
+    <a id="exportReviews" href="/api/export" target="_blank">导出复核 JSONL</a>
   </div>
   <p id="notice" role="status"></p>
   <p id="batchUnavailable" class="panel" hidden>
@@ -691,8 +720,29 @@
       await seekFrame({ index });
       listEvents();
     }
+    function updateSourceNavigation() {
+      const source = $("source"), total = source.options.length, index = source.selectedIndex;
+      $("sourcePosition").textContent = `第 ${index < 0 ? 0 : index + 1} / ${total} 条`;
+      source.disabled = savingReview || total === 0;
+      $("prevSource").disabled = savingReview || index <= 0;
+      $("nextSource").disabled = savingReview || index < 0 || index >= total - 1;
+    }
+    async function moveSource(delta) {
+      if (savingReview) throw Error("正在保存复核，请稍后切换视频。");
+      const source = $("source"), next = source.selectedIndex + delta;
+      if (next < 0 || next >= source.options.length) return;
+      source.selectedIndex = next;
+      const selectedId = source.value;
+      await selectSource();
+      if (report?.source_id === selectedId && source.value === selectedId) $("sourceControls").scrollIntoView({block: "start"});
+    }
     async function selectSource() {
-      if (savingReview) { $("source").value = report.source_id; throw Error("正在保存复核，请稍后切换视频。"); }
+      if (savingReview) {
+        if (report) $("source").value = report.source_id;
+        updateSourceNavigation();
+        throw Error("正在保存复核，请稍后切换视频。");
+      }
+      updateSourceNavigation();
       for (const controller of pendingGets) controller.abort();
       eventPage = 0;
       generation++;
@@ -744,6 +794,7 @@
       if (report.start_s !== undefined) {
         video.currentTime = report.start_s - origin();
         await loadWindow(report.start_s);
+        if (gen !== generation) return;
         draw(frames[0]);
       }
     }
@@ -760,14 +811,14 @@
     async function save(body) {
       if (savingReview) throw Error("复核正在保存，请稍候。");
       savingReview = true;
-      $("source").disabled = true;
+      updateSourceNavigation();
       try {
       await api("/api/review", body);
       reviews = await api("/api/reviews");
       reviewStarted = performance.now();
       text("notice", "复核已保存。原始视频和标注未修改。");
       listEvents();
-      } finally { savingReview = false; $("source").disabled = false; }
+      } finally { savingReview = false; updateSourceNavigation(); }
     }
     function renderIssues() {
       const target = $("issues");
@@ -874,6 +925,8 @@
       return seekFrame({ timestamp: time });
     });
     $("source").onchange = run(selectSource);
+    $("prevSource").onclick = run(() => moveSource(-1));
+    $("nextSource").onclick = run(() => moveSource(1));
     $("still").onerror = () => {
       if (!$("still").getAttribute("src")) return;
       text("notice", "指定帧解码失败，不能作为逐帧证据。");
@@ -908,12 +961,17 @@
       $("evaluationLink").href =
         QC_BASE + "/?run=" + encodeURIComponent(activeRun) + "#evaluation";
       reviews = await api("/api/reviews");
-      for (const source of batch.sources)
+      for (const [index, source] of batch.sources.entries()) {
+        const category = Array.isArray(source.category) ? source.category.filter(s => typeof s === "string") : [];
+        const label = category.length ? `${category.join(" / ")} · ${source.id.slice(0, 16)}` : source.id;
         option(
           "source",
           source.id,
-          `${source.id} · ${name(source.status)} · ${source.events} 条线索`,
+          `${index + 1}. ${label} · ${name(source.status)} · ${source.events} 条线索`,
         );
+      }
+      updateSourceNavigation();
+      if (!batch.sources.length) { text("notice", "这个批次没有可切换的视频。"); return; }
       for (const [key, label] of Object.entries(batch.labels)) {
         option("typeFilter", key, label);
         option("issueType", key, label);

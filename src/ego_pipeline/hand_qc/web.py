@@ -144,6 +144,7 @@ def make_handler(root):
                                     "review_policy_version": POLICY_VERSION,
                                     "summary": summary,
                                     "sources": [{"id": r["source_id"], "status": r["status"],
+                                                 "category": r.get("source", {}).get("category", []),
                                                  "events": len(r["events"]), "capabilities": capabilities(r)}
                                                 for r in reports.values()]})
                 elif url.path == "/api/source":
