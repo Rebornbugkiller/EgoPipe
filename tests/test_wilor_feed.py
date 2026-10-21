@@ -140,7 +140,8 @@ def test_feed_aba_matches_old_arrays_and_loads_once(tmp_path, monkeypatch):
         candidate.close()
 
 
-def test_two_requests_overlap_without_mixing_batches(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared,cooperative", [(False, True), (True, True), (True, False)])
+def test_two_requests_overlap_without_mixing_batches(tmp_path, monkeypatch, shared, cooperative):
     blocked, second_gpu = threading.Event(), threading.Event()
 
     def crop(frame, side):
@@ -152,7 +153,10 @@ def test_two_requests_overlap_without_mixing_batches(tmp_path, monkeypatch):
         if min(ids) >= 40:
             second_gpu.set()
 
-    candidate, calls = backend(monkeypatch, crop_hook=crop, model_hook=model)
+    overrides = {'crop_workers': 8, 'crop_pool': {'workers': 8, 'capacity': 64,
+        'processes_per_node': 8, 'cpu_budget': 128, 'other_cpu_reserve': 64}} if shared else {}
+    candidate, calls = backend(monkeypatch, feed=cooperative, crop_hook=crop,
+                               model_hook=model, config_overrides=overrides)
     try:
         with ThreadPoolExecutor(2) as pool:
             first = pool.submit(candidate.run_with_metrics, request(tmp_path / "a"))
@@ -161,10 +165,12 @@ def test_two_requests_overlap_without_mixing_batches(tmp_path, monkeypatch):
             a, ma = first.result(timeout=5)
             b, mb = second.result(timeout=5)
         assert calls["peak_gpu"] == 1
-        assert ma["feed_peak_contexts"] == mb["feed_peak_contexts"] == 2
+        if cooperative:
+            assert ma["feed_peak_contexts"] == mb["feed_peak_contexts"] == 2
         assert all(max(batch) < 18 or min(batch) >= 40 for batch in calls["models"])
-        assert json.loads((tmp_path / "a" / "wilor-metrics.json").read_text())["feed_context_id"] == ma["feed_context_id"]
-        assert json.loads((tmp_path / "b" / "wilor-metrics.json").read_text())["feed_context_id"] == mb["feed_context_id"]
+        if cooperative:
+            assert json.loads((tmp_path / "a" / "wilor-metrics.json").read_text())["feed_context_id"] == ma["feed_context_id"]
+            assert json.loads((tmp_path / "b" / "wilor-metrics.json").read_text())["feed_context_id"] == mb["feed_context_id"]
         baseline, _ = backend(monkeypatch, feed=False)
         equal(arrays(a), arrays(baseline.run(request(tmp_path / "a-old"))))
         equal(arrays(b), arrays(baseline.run(request(tmp_path / "b-old", start=20))))

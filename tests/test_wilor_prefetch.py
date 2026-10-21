@@ -379,3 +379,19 @@ def test_prefetch_cancel_cleanup_does_not_replace_consumer_failure():
     assert caught.value is original
     assert original.prefetch_cleanup_error is cleanup
     assert not frames.thread.is_alive()
+
+
+def test_shared_crop_pool_preserves_arrays_and_request_bound(tmp_path, monkeypatch):
+    config = {'batch_size': 3, 'crop_workers': 4, 'double_buffer': True, 'prefetch_frames': 2}
+    backend, calls = fake_backend(monkeypatch, config)
+    baseline = arrays(backend.run(request(tmp_path / 'private')))
+    config['crop_pool'] = {'workers': 4, 'capacity': 8, 'processes_per_node': 8,
+                           'cpu_budget': 64, 'other_cpu_reserve': 32}
+    first = arrays(backend.run(request(tmp_path / 'shared-a')))
+    arrays(backend.run(request(tmp_path / 'shared-b', n=4, start=20)))
+    again = arrays(backend.run(request(tmp_path / 'shared-a2')))
+    assert_equal(baseline, first)
+    assert_equal(first, again)
+    assert calls['loads'] == 1
+    assert backend.last_metrics['peak_pending_crops'] <= 6
+    assert backend.last_metrics['crop_pool'] == config['crop_pool']

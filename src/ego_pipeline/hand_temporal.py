@@ -23,7 +23,7 @@ from scipy.spatial.transform import Rotation
 
 from .geometry import GeometryError, HandTrack
 
-VERSION = "ego.hand_temporal.v1.1"
+VERSION = "ego.hand_temporal.v2"
 # WiLoR 输出已经转换到 MANO-compatible 的 21 点顺序，每个手指从腕开始。
 PARENTS = np.array([-1, 0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15, 0, 17, 18, 19])
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -35,6 +35,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "translation": {"min_cutoff": 2.0, "beta": 5.0},
     "rotation": {"min_cutoff": 2.0, "beta": 0.5},
     "articulation": {"min_cutoff": 2.0, "beta": 0.5},
+    "translation_space": "xyz",
+    "depth_window_s": 0.3,
+    "depth": {"min_cutoff": 1.0, "beta": 1.0},
+    "bridge_gap_s": 0.2,
+    "joint_acceleration_weight": 1e-10,
+    "joint_huber_delta_px": 5.0,
+    "joint_irls_iterations": 4,
 }
 
 
@@ -57,20 +64,29 @@ def validate_temporal_config(config: Mapping[str, Any] | None = None) -> dict[st
         raise GeometryError(f"未知手部时序参数: {sorted(unknown)}")
     result = copy.deepcopy(DEFAULT_CONFIG)
     for key, value in supplied.items():
-        if key in ("translation", "rotation", "articulation"):
+        if key in ("translation", "rotation", "articulation", "depth"):
             if not isinstance(value, Mapping) or set(value) - {"min_cutoff", "beta"}:
                 raise GeometryError(f"{key} 仅支持 min_cutoff 和 beta")
             result[key].update(value)
         else:
             result[key] = value
-    if result["method"] not in ("one_euro", "local_poly"):
-        raise GeometryError("method 仅支持 one_euro 或 local_poly")
+    if result["method"] not in ("one_euro", "local_poly", "joint_solve"):
+        raise GeometryError("method 仅支持 one_euro、local_poly 或 joint_solve")
+    if result["translation_space"] not in ("xyz", "ray"):
+        raise GeometryError("translation_space 仅支持 xyz 或 ray")
+    if result["method"] == "joint_solve" and result["translation_space"] != "xyz":
+        raise GeometryError("joint_solve 直接求解相机系腕位置，不支持 translation_space=ray")
+    iterations = result["joint_irls_iterations"]
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or not 1 <= iterations <= 20:
+        raise GeometryError("joint_irls_iterations 必须是 1 到 20 的整数")
     order = result["polynomial_order"]
     if isinstance(order, bool) or not isinstance(order, int) or order != 2:
         raise GeometryError("polynomial_order 当前只支持二阶拟合，即 2")
-    for name in ("window_s", "max_gap_s", "derivative_cutoff"):
+    for name in ("window_s", "max_gap_s", "derivative_cutoff", "depth_window_s", "joint_huber_delta_px"):
         result[name] = _number(result[name], name)
-    for name in ("translation", "rotation", "articulation"):
+    for name in ("bridge_gap_s", "joint_acceleration_weight"):
+        result[name] = _number(result[name], name, allow_zero=True)
+    for name in ("translation", "rotation", "articulation", "depth"):
         result[name]["min_cutoff"] = _number(result[name]["min_cutoff"], f"{name}.min_cutoff")
         result[name]["beta"] = _number(result[name]["beta"], f"{name}.beta", allow_zero=True)
     return result
@@ -84,14 +100,25 @@ def _breaks(track: HandTrack) -> np.ndarray:
     return np.repeat(value[:, None], 2, axis=1) if value.ndim == 1 else value
 
 
-def _segments(track: HandTrack, hand: int, breaks: np.ndarray, max_gap: float) -> list[np.ndarray]:
+def _segments(
+    track: HandTrack, hand: int, breaks: np.ndarray, max_gap: float, bridge_gap: float = 0.0,
+) -> list[np.ndarray]:
     valid = np.flatnonzero(track.valid[:, hand])
     if not len(valid):
         return []
+    missing = np.diff(valid) != 1
+    elapsed = np.diff(track.timestamps_s[valid])
+    if bridge_gap:
+        # 缺口帧没有观测，不参与解；显式剪切标记即使落在缺口内也必须生效。
+        cumulative = np.cumsum(breaks[:, hand], dtype=np.int64)
+        explicit = cumulative[valid[1:]] != cumulative[valid[:-1]]
+        gap_restart = np.where(missing, elapsed > bridge_gap, elapsed > max_gap)
+    else:
+        explicit = breaks[valid[1:], hand]
+        gap_restart = missing | (elapsed > max_gap)
     restart = (
-        (np.diff(valid) != 1)
-        | (np.diff(track.timestamps_s[valid]) > max_gap)
-        | breaks[valid[1:], hand]
+        gap_restart
+        | explicit
         | (track.inferred[valid[1:], hand] != track.inferred[valid[:-1], hand])
     )
     return np.split(valid, np.flatnonzero(restart) + 1)
@@ -219,6 +246,23 @@ def _smooth_segment(
         smoothed_root = _local_vectors(root, windows)
         smoothed_rotations = _local_rotations(rotations, windows)
         smoothed_directions = _normalize_directions(_local_vectors(directions, windows), directions)
+    if config["translation_space"] == "ray":
+        if np.any(root[:, 2] <= 0):
+            raise GeometryError("ray 平滑要求有效腕点的深度为正")
+        rays = np.column_stack((root[:, :2] / root[:, 2:3], np.log(root[:, 2])))
+        if config["method"] == "one_euro":
+            uv = _one_euro_vectors(times, rays[:, :2], config["translation"], derivative)
+            depth = _one_euro_vectors(times, rays[:, 2:3], config["depth"], derivative)[:, 0]
+        else:
+            uv = _local_vectors(rays[:, :2], windows)
+            depth = _local_vectors(
+                rays[:, 2], _local_windows(times, config["depth_window_s"], config["polynomial_order"]),
+            )
+        with np.errstate(over="ignore", under="ignore"):
+            z = np.exp(depth)
+        if not np.isfinite(z).all() or np.any(z <= 0):
+            raise GeometryError("ray 深度平滑产生不可表示的正深度，请检查输入或缩短窗口")
+        smoothed_root = np.column_stack((uv * z[:, None], z))
     # 若某条骨段原长为 0，方向没有定义。保守保留该骨段在这一连续段内的原方向，
     # 不让未定义方向污染邻帧；长度仍逐帧原样保存。正常 MANO 骨架不触发此分支。
     degenerate = np.any(lengths[..., 0] <= 1e-12, axis=0)
@@ -233,7 +277,149 @@ def _smooth_segment(
     return camera_joints, smoothed_rotations
 
 
-def filter_hand_track(track: HandTrack, config: Mapping[str, Any] | None = None) -> HandTrack:
+def _camera_intrinsics(calibration: Any) -> dict[str, float]:
+    """接收流水线 calibration JSON，或显式的 3x3 内参矩阵。"""
+    if isinstance(calibration, Mapping):
+        value = calibration.get("camera", calibration)
+        if not isinstance(value, Mapping):
+            raise GeometryError("calibration.camera 必须是内参对象")
+        if all(key in value for key in ("fx", "fy", "cx", "cy")):
+            try:
+                camera = {key: float(value[key]) for key in ("fx", "fy", "cx", "cy")}
+            except (TypeError, ValueError) as exc:
+                raise GeometryError("相机内参必须是有限数值") from exc
+        else:
+            matrix = value.get("K", value.get("camera_matrix"))
+            if matrix is None:
+                raise GeometryError("joint_solve 需要 calibration.camera 的 fx/fy/cx/cy 或 K")
+            camera = _camera_intrinsics(matrix)
+    elif calibration is not None:
+        try:
+            matrix = np.asarray(getattr(calibration, "K", calibration), dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise GeometryError("joint_solve 内参矩阵必须为 3x3") from exc
+        if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.array_equal(
+            matrix[2], [0, 0, 1]
+        ) or matrix[0, 1] != 0 or matrix[1, 0] != 0:
+            raise GeometryError("joint_solve 仅支持无 skew 的 3x3 针孔内参")
+        camera = dict(zip(("fx", "fy", "cx", "cy"), matrix[[0, 1, 0, 1], [0, 1, 2, 2]]))
+    else:
+        raise GeometryError("joint_solve 需要 calibration 内参，不能猜测焦距")
+    if not np.isfinite(list(camera.values())).all() or camera["fx"] <= 0 or camera["fy"] <= 0:
+        raise GeometryError("相机焦距必须是有限正数，主点必须有限")
+    return camera
+
+
+def _joint_observations(track: HandTrack) -> tuple[np.ndarray, str]:
+    """只读原始观测；投影自身关节的替代观测应由评测端显式提供并标记。"""
+    n = len(track.timestamps_s)
+    full = track.extras.get("raw_keypoints_2d_full")
+    if full is not None:
+        pixels = np.asarray(full, dtype=float)
+        if pixels.shape != (n, 2, 21, 2):
+            raise GeometryError("raw_keypoints_2d_full 必须是 (N,2,21,2)")
+        source = "raw_keypoints_2d_full"
+    else:
+        names = ("raw_keypoints_2d_crop", "crop_center", "crop_size")
+        if any(name not in track.extras for name in names):
+            raise GeometryError("joint_solve 需要原始 2D 观测和裁切参数，不能静默改用自身投影")
+        crop, center, size = (np.asarray(track.extras[name], dtype=float) for name in names)
+        if crop.shape != (n, 2, 21, 2) or center.shape != (n, 2, 2) or size.shape != (n, 2):
+            raise GeometryError("joint_solve 的原始 2D 点或裁切参数形状错误")
+        if not np.isfinite(center[track.valid]).all() or not np.isfinite(size[track.valid]).all() or np.any(
+            size[track.valid] <= 0
+        ):
+            raise GeometryError("有效手的裁切中心必须有限，尺寸必须为正")
+        from .backends.wilor import crop_keypoints_to_pixels
+
+        pixels = np.full_like(crop, np.nan)
+        for frame, hand in np.argwhere(track.valid):
+            pixels[frame, hand] = crop_keypoints_to_pixels(
+                crop[frame, hand], center[frame, hand], size[frame, hand], right=bool(hand),
+            )
+        source = "raw_keypoints_2d_crop"
+    if not np.isfinite(pixels[track.valid]).all():
+        raise GeometryError("joint_solve 的有效手必须有完整有限的 21 个 2D 观测")
+    return pixels, source
+
+
+def _joint_roots(
+    times: np.ndarray, relative_joints: np.ndarray, raw_roots: np.ndarray,
+    pixels: np.ndarray, camera: dict[str, float], config: dict[str, Any],
+) -> np.ndarray:
+    """解块五对角的正规方程，内存随帧数线性增长；Huber 以像素残差计权。"""
+    import warnings
+
+    from scipy import sparse
+    from scipy.sparse.linalg import MatrixRankWarning, spsolve
+
+    from .backends.wilor import translation_system
+
+    n = len(times)
+    normalized = (pixels - [camera["cx"], camera["cy"]]) / [camera["fx"], camera["fy"]]
+    systems, targets = zip(*(translation_system(j, p) for j, p in zip(relative_joints, normalized)))
+    systems, targets = np.asarray(systems), np.asarray(targets)
+    if np.any(np.linalg.matrix_rank(systems) != 3):
+        raise GeometryError("joint_solve 的 2D 观测退化，不能确定腕深度")
+    # 以线性轨迹为基线求残差，减少长时间轴和大正则项造成的消减误差。
+    baseline = raw_roots.copy()
+    if n > 1:
+        baseline = raw_roots[0] + (raw_roots[-1] - raw_roots[0]) * (
+            (times - times[0]) / (times[-1] - times[0])
+        )[:, None]
+    shifted_targets = targets - np.einsum("nki,ni->nk", systems, baseline)
+    if n > 2 and config["joint_acceleration_weight"]:
+        dt = np.diff(times)
+        span = (dt[:-1] + dt[1:]) / 2
+        coefficients = np.column_stack((1 / dt[:-1], -1 / dt[:-1] - 1 / dt[1:], 1 / dt[1:]))
+        coefficients /= span[:, None]
+        # dt 积分避免同样轨迹因 FPS 或 VFR 变化而改变正则强度。
+        acceleration = sparse.coo_matrix(
+            ((coefficients * np.sqrt(span[:, None])).ravel(),
+             (np.repeat(np.arange(n - 2), 3), (np.arange(n - 2)[:, None] + np.arange(3)).ravel())),
+            shape=(n - 2, n),
+        ).tocsr()
+        regularizer = sparse.kron(acceleration.T @ acceleration, sparse.eye(3), format="csc")
+        regularizer *= config["joint_acceleration_weight"]
+    else:
+        regularizer = sparse.csc_matrix((3 * n, 3 * n))
+    if n > 1:
+        dt = np.diff(times)
+        duration_weights = np.r_[dt[0] / 2, (dt[:-1] + dt[1:]) / 2, dt[-1] / 2]
+    else:
+        duration_weights = np.ones(1)
+    row = np.broadcast_to(np.arange(n)[:, None, None] * 3 + np.arange(3)[None, :, None], (n, 3, 3))
+    col = np.broadcast_to(np.arange(n)[:, None, None] * 3 + np.arange(3)[None, None, :], (n, 3, 3))
+    weights = np.ones((n, 21))
+    result = raw_roots.copy()
+    for _ in range(config["joint_irls_iterations"]):
+        equation_weights = np.repeat(weights, 2, axis=1) * duration_weights[:, None] / 42
+        hessian = np.einsum("nki,nk,nkj->nij", systems, equation_weights, systems)
+        normal = sparse.coo_matrix((hessian.ravel(), (row.ravel(), col.ravel())), shape=(n * 3, n * 3))
+        rhs = np.einsum("nki,nk,nk->ni", systems, equation_weights, shifted_targets)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", MatrixRankWarning)
+                delta = spsolve(normal.tocsc() + regularizer, rhs.ravel()).reshape(n, 3)
+        except (MatrixRankWarning, RuntimeError, ValueError) as exc:
+            raise GeometryError("joint_solve 稀疏方程求解失败") from exc
+        result = baseline + delta
+        if not np.isfinite(result).all():
+            raise GeometryError("joint_solve 返回非有限腕位置")
+        points = relative_joints + result[:, None]
+        depth = points[..., 2:3]
+        projected = np.divide(points[..., :2], depth, out=np.full_like(points[..., :2], np.inf),
+                              where=depth > 1e-8)
+        projected = projected * [camera["fx"], camera["fy"]] + [camera["cx"], camera["cy"]]
+        errors = np.linalg.norm(projected - pixels, axis=-1)
+        # 极坏观测不能把整个数据块权重清零，否则稀疏方程可能失去锚点。
+        weights = np.clip(config["joint_huber_delta_px"] / np.maximum(errors, 1e-12), 1e-12, 1.0)
+    return result
+
+
+def filter_hand_track(
+    track: HandTrack, config: Mapping[str, Any] | None = None, calibration: Any = None,
+) -> HandTrack:
     """按完整会话过滤两条手轨迹；不改变输入、不填缺失、不混淆原始模型字段。
 
     hand_temporal_break_before 的 True 表示该帧必须重置，可用于上游已确认的
@@ -245,15 +431,28 @@ def filter_hand_track(track: HandTrack, config: Mapping[str, Any] | None = None)
     breaks = _breaks(track)
     if bool(np.asarray(track.extras.get("hand_temporal_applied", False))):
         raise GeometryError("输入已经过手部时序处理；请从原始 hands 重新生成，避免重复滤波")
+    if parameters["translation_space"] == "ray" and np.any(track.joints_camera[:, :, 0, 2][track.valid] <= 0):
+        raise GeometryError("ray 平滑要求有效腕点的深度为正")
     joints = track.joints_camera.copy()
     rotations = track.wrist_rotations_camera.copy()
     segment_ids = np.full(track.valid.shape, -1, dtype=np.int64)
+    is_joint = parameters["method"] == "joint_solve"
+    camera = _camera_intrinsics(calibration) if is_joint else None
+    pixels, observation_source = _joint_observations(track) if is_joint else (None, "unused")
     for hand in range(2):
-        for segment_id, indices in enumerate(_segments(track, hand, breaks, parameters["max_gap_s"])):
+        segments = _segments(track, hand, breaks, parameters["max_gap_s"],
+                             parameters["bridge_gap_s"] if is_joint else 0.0)
+        for segment_id, indices in enumerate(segments):
             result_joints, result_rotations = _smooth_segment(
                 track.timestamps_s[indices], track.joints_camera[indices, hand],
                 track.wrist_rotations_camera[indices, hand], parameters,
             )
+            if is_joint:
+                relative = result_joints - result_joints[:, :1]
+                roots = _joint_roots(track.timestamps_s[indices], relative,
+                                     track.joints_camera[indices, hand, 0], pixels[indices, hand],
+                                     camera, parameters)
+                result_joints = relative + roots[:, None]
             joints[indices, hand] = result_joints
             rotations[indices, hand] = result_rotations
             segment_ids[indices, hand] = segment_id
@@ -272,6 +471,7 @@ def filter_hand_track(track: HandTrack, config: Mapping[str, Any] | None = None)
         hand_temporal_depth_fallback=depth_fallback,
         hand_temporal_geometry_constraint=np.array("preserve_raw_per_frame_bone_lengths;not_MANO_pose"),
         hand_temporal_observation_policy=np.array("no_gap_filling;preserve_valid_and_inferred"),
+        hand_temporal_observation_source=np.array(observation_source),
     )
     return HandTrack(
         track.timestamps_s.copy(), joints, rotations, track.valid.copy(), track.inferred.copy(),

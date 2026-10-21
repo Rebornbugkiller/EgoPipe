@@ -20,7 +20,8 @@ from .cluster import CapacityError, ClusterController, ClusterError, FencedLease
 from .contracts import canonical_json
 
 CALLS = {"enqueue", "register", "claim", "start", "renew", "commit", "fail", "release",
-         "confirm_stopped", "recover_success", "status", "drain"}
+         "confirm_stopped", "recover_success", "status", "drain", "configure_sources",
+         "source_status", "publish_source_clips", "fail_source"}
 LEASE_CALLS = {"claim", "start", "renew"}
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in
                          ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
@@ -139,6 +140,18 @@ class ClusterClient:
 
     def enqueue(self, session_id: str, payload: dict[str, Any], cost: float = 1) -> dict[str, Any]:
         return self._call("enqueue", session_id=session_id, payload=payload, cost=cost)
+
+    def configure_sources(self, owners):
+        return self._call("configure_sources", owners=owners)
+
+    def source_status(self, source_id):
+        return self._call("source_status", source_id=source_id)
+
+    def publish_source_clips(self, source_id, node_id, clips):
+        return self._call("publish_source_clips", source_id=source_id, node_id=node_id, clips=clips)
+
+    def fail_source(self, source_id, node_id, error):
+        return self._call("fail_source", source_id=source_id, node_id=node_id, error=error)
 
     def register(self, node: NodeSpec, observed_rate: float | None = None) -> dict[str, Any]:
         return self._call("register", node=node, observed_rate=observed_rate)

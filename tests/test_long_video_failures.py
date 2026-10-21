@@ -43,10 +43,12 @@ def test_source_fingerprint_is_not_repeated_for_virtual_clips(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("source_slots", [1, 2])
-def test_same_fingerprint_sources_reuse_live_workers_and_release_cache_safely(tmp_path, source_slots):
+@pytest.mark.parametrize("prepare_ahead", [0, 1])
+def test_same_fingerprint_sources_reuse_live_workers_and_release_cache_safely(tmp_path, source_slots, prepare_ahead):
     sessions = sources(tmp_path)
     config = settings()
     config["long_video"]["source_slots"] = source_slots
+    config["long_video"]["source_prepare_ahead"] = prepare_ahead
     config["cache_dir"] = str(tmp_path / "cache")
     result = run_pipeline(sessions, config, tmp_path / "run", lambda _: None)
     assert result["succeeded"] == 8 and result["failed"] == result["failed_sources"] == 0

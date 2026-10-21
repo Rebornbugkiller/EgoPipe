@@ -18,6 +18,7 @@ from .config import source_version
 from .contracts import Resources, Session, Task
 from .executor import make_executor
 from .model_versions import freeze_model_versions
+from .scheduling_limits import in_flight_room, split_in_flight
 from .store import artifact, write_json
 
 
@@ -78,7 +79,10 @@ def make_task(sid: str, stage: str, current: dict[str, Any], config: dict[str, A
     elif stage == "hand_temporal":
         inputs = {"session": {"session_id": sid}, "index_path": current["index_path"],
                   "hand_paths": list(current["hand_paths"])}
-        upstream = {k: v for k, v in current["upstream"].items() if k == "index" or k.startswith("hands_")}
+        if current.get("calibration_path"):
+            inputs["calibration_path"] = current["calibration_path"]
+        upstream = {k: v for k, v in current["upstream"].items()
+                    if k in {"index", "calibration"} or k.startswith("hands_")}
     else:
         required = fields[stage]
         inputs = {
@@ -131,10 +135,8 @@ def run_streaming(sessions: list[Session], config: dict[str, Any], root: Path,
                   progress: Callable[[str], None], *, session_source=None,
                   executor=None, close_executor: bool = True) -> dict[str, Any]:
     if config.get("long_video", {}).get("enabled"):
-        if session_source is not None:
-            raise ValueError("长视频模式暂不接入跨机租约来源，请使用本机原视频清单")
         from .long_video import run_long_video
-        return run_long_video(sessions, config, root, progress, executor=executor, close_executor=close_executor)
+        return run_long_video(sessions, config, root, progress, executor=executor, close_executor=close_executor, clip_source=session_source)
     with run_lock(root):
         return _run(sessions, config, root, progress, session_source=session_source,
                     shared_executor=executor, close_executor=close_executor)
@@ -286,7 +288,7 @@ def _run(sessions: list[Session], config: dict[str, Any], root: Path,
                 item = waiting.popleft()
                 active[item.session_id] = context(item)
             for sid, c in active.items():
-                if len(fingerprints) >= cfg["fingerprint_slots"] or len(running) + len(fingerprints) >= cfg["in_flight"]:
+                if len(fingerprints) >= cfg["fingerprint_slots"] or not in_flight_room(cfg, running.values(), "cpu", len(fingerprints)):
                     break
                 if "fingerprint" not in c["scheduled"]:
                     c["scheduled"].add("fingerprint")
@@ -304,7 +306,8 @@ def _run(sessions: list[Session], config: dict[str, Any], root: Path,
 
             # 每次领取后重新轮询。导出优先，其余阶段和每阶段会话都转动游标。
             changed = True
-            while changed and len(running) + len(fingerprints) < cfg["in_flight"]:
+            while changed and (split_in_flight(cfg) or
+                               len(running) + len(fingerprints) < cfg["in_flight"]):
                 changed = False
                 # 仅对有槽上限的轻阶段启用优先级，避免其热槽被长任务拿走。
                 # export/整会话去抖仍最高优先；优先组内部继续使用轮询顺序。
@@ -327,6 +330,9 @@ def _run(sessions: list[Session], config: dict[str, Any], root: Path,
                             continue  # 相同内容只保留一个在途任务，提交成功后其他会话再读缓存。
                         if hasattr(executor, "mark_ready"):
                             executor.mark_ready(task)
+                        kind = "geometry" if task.resources.gpus else "cpu"
+                        if not in_flight_room(cfg, running.values(), kind, len(fingerprints)):
+                            continue
                         if not executor.capacity(task):
                             continue
                         executor.submit(task)
@@ -381,6 +387,8 @@ def _run(sessions: list[Session], config: dict[str, Any], root: Path,
                     for name in ("video_path", "right_video_path"):
                         if c.get("fingerprints", {}).get(name):
                             cache.release(c["fingerprints"][name])
+                if hasattr(executor, "forget_ready_session"):
+                    executor.forget_ready_session(sid)
                 del active[sid]
                 persist()
             if not running and not fingerprints and not active and waiting and not allow_admission:

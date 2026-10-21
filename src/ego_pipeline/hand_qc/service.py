@@ -13,10 +13,21 @@ from pathlib import Path
 from ..contracts import digest, file_digest
 from ..geometry import load_hand_track
 from ..store import write_json
-from . import SCHEMA, VERSION
+from . import READABLE_SCHEMAS, SCHEMA, VERSION
 from .metrics import coordinate_frames, events_from_frames
 from .settings import validate
 from .vision import inspect_video
+
+INPUT_PATHS = ("video_path", "hands_path", "calibration_path", "camera_path", "raw_hands_path")
+OPTIONAL_GEOMETRY_PATHS = ("camera_path", "raw_hands_path")
+
+
+def capabilities(report):
+    """旧快照只在响应中补能力声明，绝不改写历史文件。"""
+    return report.get("geometry", {}).get("capabilities", {
+        "camera_pose": False, "world_fusion": False,
+        "raw_comparison": False, "distance_statistics": False,
+    })
 
 
 def json_text(value):
@@ -41,9 +52,9 @@ def collect(manifest):
         if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", sid) or sid in seen:
             raise ValueError("清单 id 必须唯一且只含字母、数字、点、下划线、短横线")
         seen.add(sid)
-        for key in ("video_path", "hands_path", "calibration_path"):
+        for key in INPUT_PATHS:
             value = row.get(key)
-            if value is None and key == "calibration_path":
+            if value is None and key not in ("video_path", "hands_path"):
                 continue
             if not isinstance(value, str) or not value or "://" in value:
                 raise ValueError(f"{key} 必须为本地路径")
@@ -55,11 +66,22 @@ def collect(manifest):
     return rows
 
 
-def fingerprints(source):
+def fingerprints(source, keys=("video_path", "hands_path", "calibration_path")):
     return {key: {"path": source[key], "sha256": file_digest(source[key]),
                   "size_bytes": Path(source[key]).stat().st_size,
                   "mtime_ns": Path(source[key]).stat().st_mtime_ns}
-            for key in ("video_path", "hands_path", "calibration_path") if source.get(key)}
+            for key in keys if source.get(key)}
+
+
+def optional_fingerprints(source):
+    result, errors = {}, []
+    for key in OPTIONAL_GEOMETRY_PATHS:
+        if source.get(key):
+            try:
+                result.update(fingerprints(source, (key,)))
+            except (OSError, ValueError) as exc:
+                errors.append({"capability": key, "message": str(exc)})
+    return result, errors
 
 
 def init_db(path):
@@ -79,7 +101,7 @@ def run(manifest, output, config=None, progress=None):
     # 防止输出路径是源文件所在目录的替代路径；每次只写新批次。
     for source in sources:
         if any(Path(source[key]) == root or Path(source[key]).is_relative_to(root)
-               for key in ("video_path", "hands_path", "calibration_path") if source.get(key)):
+               for key in INPUT_PATHS if source.get(key)):
             raise ValueError("输入文件不能位于质检输出目录内")
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:12]
     snapshot = root / "hand-qc-runs" / run_id
@@ -103,13 +125,14 @@ def run(manifest, output, config=None, progress=None):
         if progress:
             progress({"phase": "检查视频", "source_id": source["id"], "completed": index, "total": len(sources)})
         item_started = time.monotonic()
-        report = {"source_id": source["id"], "source": source, "run_id": run_id,
+        report = {"source_id": source["id"], "source": source, "run_id": run_id, "schema_version": SCHEMA,
                   "status": "failed", "errors": [], "events": [], "coverage": {},
                   "source_fingerprints": {}, "is_ground_truth": False, "calibrated": False}
         frames = []
         try:
             before = fingerprints(source)
-            report["source_fingerprints"] = before
+            optional_before, optional_errors = optional_fingerprints(source)
+            report["source_fingerprints"] = {**before, **optional_before}
             report["recording_id"] = source.get("recording_id", before["video_path"]["sha256"])
             track = load_hand_track(source["hands_path"])
             clip = source.get("clip")
@@ -143,6 +166,29 @@ def run(manifest, output, config=None, progress=None):
                     frame["image_status"] = "timeline_unavailable"
             if clip:
                 frames[-1]["end_s"] = clip["end_s"]
+            from .geometry_view import enrich_frames
+
+            geometry_source = dict(source)
+            if image["timeline_status"] == "aligned":
+                geometry_source["break_frames"] = sorted(set(breaks + image["detected_break_frames"]))
+            report["geometry"] = enrich_frames(geometry_source, track, frames, cfg)
+            final_optional, final_errors = optional_fingerprints(source)
+            changed_optional = [key for key in OPTIONAL_GEOMETRY_PATHS
+                                if optional_before.get(key) != final_optional.get(key)]
+            if changed_optional:
+                # 可选输入在检查期间变化，仅撤回扩展几何；已有手部诊断仍有效。
+                for key in changed_optional:
+                    geometry_source.pop(key, None)
+                report["geometry"] = enrich_frames(geometry_source, track, frames, cfg)
+            geometry_errors = report["geometry"].setdefault("errors", [])
+            for error in optional_errors + final_errors:
+                if error not in geometry_errors:
+                    geometry_errors.append(error)
+            report["geometry"]["errors"].extend(
+                {"capability": key, "message": "可选输入在检查期间变化，已撤回对应能力"}
+                for key in sorted(set(changed_optional)))
+            if report["geometry"]["errors"]:
+                report["geometry"]["status"] = "partial"
             report["scale_status"] = track.scale_status
             report["scale_id"] = track.scale_id
             report["start_s"], report["end_s"] = frames[0]["timestamp_s"], frames[-1]["end_s"]
@@ -160,12 +206,15 @@ def run(manifest, output, config=None, progress=None):
             report["events"] = events_from_frames(source["id"], frames, cfg)
             report["errors"].extend(image["errors"])
             report["status"] = "complete" if image_counts.get("checked", 0) == len(frames) else "partial"
+            if report["geometry"].get("errors"):
+                report["status"] = "partial"
             if fingerprints(source) != before:
                 raise ValueError("source_changed_during_check")
         except Exception as exc:
             report["status"] = "failed"
             report["errors"].append(f"{type(exc).__name__}: {exc}")
             report["events"] = []
+            report.pop("geometry", None)
             frames = []
         report["elapsed_s"] = time.monotonic() - item_started
         with sqlite3.connect(snapshot / "frames.sqlite") as db:
@@ -214,9 +263,12 @@ def open_run(root):
             raise ValueError("批次标识无效")
         snapshot = root / "hand-qc-runs" / run_id
     provenance = json.loads((snapshot / "provenance.json").read_text())
-    if provenance.get("schema_version") != SCHEMA:
+    if provenance.get("schema_version") not in READABLE_SCHEMAS:
         raise ValueError("此批次使用旧版质检格式，请用当前配置重新运行；历史文件保留在原目录")
     reports = json.loads((snapshot / "reports.json").read_text())
+    for report in reports:
+        report["schema_version"] = provenance["schema_version"]
+        report["capabilities"] = capabilities(report)
     return snapshot, {r["source_id"]: r for r in reports}
 
 

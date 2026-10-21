@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
 import threading
 from pathlib import Path
@@ -22,6 +23,7 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--port", default=8765, type=int)
     value.add_argument("--allow-private", action="store_true")
     value.add_argument("--lease-seconds", type=float, default=30)
+    value.add_argument("--source-owners", type=Path, help="长视频批次的 source_id 到准备节点映射 JSON")
     return value
 
 
@@ -29,6 +31,8 @@ def main() -> None:
     args = parser().parse_args()
     token = read_token(args.token_file)
     with ClusterController(args.db, args.mirror_dir, args.output_root, args.lease_seconds) as controller:
+        if args.source_owners:
+            controller.configure_sources(json.loads(args.source_owners.read_text()))
         server = ClusterServer((args.host, args.port), controller, token, allow_private=args.allow_private)
 
         def stop(*unused: object) -> None:

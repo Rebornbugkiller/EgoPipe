@@ -1,0 +1,8 @@
+{
+  "method": "local_poly",
+  "translation_space": "ray",
+  "window_s": 0.12,
+  "depth_window_s": 0.3,
+  "polynomial_order": 2,
+  "max_gap_s": 0.1
+}

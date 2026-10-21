@@ -5,7 +5,9 @@ from __future__ import annotations
 from .common import BackendError, iter_video_frames, timeline
 
 
-def iter_sampled_video_frames(request, selected, *, decoder_threads=0):
+def iter_sampled_video_frames(request, selected, *, decoder_threads=0, decoder_flush_on_close=False):
+    if type(decoder_flush_on_close) is not bool:
+        raise BackendError("decoder_flush_on_close 必须是布尔值")
     times, start, end = timeline(request)
     indices = sorted(selected)
     if any(type(index) is not int or not start <= index < end for index in indices):
@@ -16,7 +18,9 @@ def iter_sampled_video_frames(request, selected, *, decoder_threads=0):
         sample = dict(request)
         sample.update(frame_start=index, frame_end=index + 1,
                       timestamps_s=[float(times[index - start])])
-        kwargs = {"decoder_threads": decoder_threads} if decoder_threads else {}
+        kwargs = {"decoder_flush_on_close": decoder_flush_on_close}
+        if decoder_threads:
+            kwargs["decoder_threads"] = decoder_threads
         frames = iter(iter_video_frames(sample, **kwargs))
         try:
             value = next(frames, None)

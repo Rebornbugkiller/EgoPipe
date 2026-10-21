@@ -144,27 +144,50 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="/hand-qc/static/dashboard.css" />
   <nav>
     <a href="/">← 质检工作台</a> ·
     <a id="evaluationLink" href="/">查看本批次评估</a>
   </nav>
-  <h1>Handpose 标注复核</h1>
+  <h1>标注可视化与质量看板</h1>
   <p>
-    坐标、时序和光流只提供复核线索。光流跟踪的是投影附近的纹理，不能证明手部可见或关节位置正确。
+    视频、3D 与指标共用原始时间轴。指标提供复核线索，不直接代表标注精度。
   </p>
   <div class="row">
     <select id="source"></select
     ><a id="exportReviews" href="/api/export" target="_blank">导出复核 JSONL</a>
   </div>
   <p id="notice" role="status"></p>
+  <section class="quad-grid" aria-label="同步标注视图">
+    <div class="view-card"><h2>原视频 <small>同一原帧，无骨架</small></h2>
+      <div class="original-stage"><canvas id="originalFrame" aria-label="原视频同步画面"></canvas></div>
+    </div>
+    <div class="view-card"><h2>骨架叠加 <small><span class="left-color">左手</span> · <span class="right-color">右手</span> · 虚线为补全</small></h2>
+      <div id="stage">
+        <video id="video" controls preload="metadata" playsinline></video><img id="still" alt="按原始时间戳解码的精确帧" /><canvas id="overlay"></canvas>
+      </div>
+    </div>
+    <div class="view-card"><h2>3D 双手 <small>分别腕部居中，保留相机朝向</small></h2>
+      <div id="handScene" class="scene" aria-label="三维手部骨架"></div>
+    </div>
+    <div class="view-card"><div class="view-head"><h2>轨迹与测距</h2>
+      <select id="sceneMode" aria-label="三维场景坐标系"><option value="camera">相机系测距</option><option value="world">世界相机轨迹</option><option value="fused">共同世界</option></select></div>
+      <div id="worldScene" class="scene" aria-label="相机轨迹与距离"></div>
+    </div>
+  </section>
+  <div class="scene-toolbar row">
+    <label><input id="sceneSkeleton" type="checkbox" checked />骨架</label>
+    <label><input id="sceneAxes" type="checkbox" checked />坐标轴</label>
+    <label><input id="sceneTrajectory" type="checkbox" checked />轨迹</label>
+    <label><input id="sceneDistances" type="checkbox" checked />测距线</label>
+    <button id="resetScene">恢复 3D 视角</button><small id="sceneStatus" role="status"></small>
+  </div>
+  <div class="pose-row panel"><div id="cameraPose">相机位姿加载中</div><div id="frameDistances"></div>
+    <details><summary>相机旋转矩阵与坐标说明</summary><pre id="rotationMatrix"></pre></details>
+  </div>
+  <section id="geometryDashboard" class="panel" aria-label="距离统计与质量指标"></section>
   <main>
     <section>
-      <div id="stage">
-        <video id="video" controls preload="metadata"></video
-        ><img id="still" alt="按原始时间戳解码的精确帧" /><canvas
-          id="overlay"
-        ></canvas>
-      </div>
       <div class="panel">
         <div class="row">
           <button id="prev">上一帧</button><button id="next">下一帧</button
@@ -186,14 +209,18 @@
         </div>
         <p id="frameInfo"></p>
         <small
-          >绿色左手，蓝色右手。逐帧按钮显示服务端按 PTS
+          >蓝色左手，红色右手。逐帧按钮显示服务端按 PTS
           解码的原帧；播放时按视频帧时间同步。</small
         >
         <select id="metric">
           <option value="wrist_residual">腕短时残差／掌长</option>
           <option value="finger_residual">手指短时残差／掌长</option>
           <option value="flow_residual">光流残差／掌长</option>
-          <option value="rotation_residual_deg">旋转残差／度</option></select
+          <option value="rotation_residual_deg">旋转残差／度</option>
+          <option value="bone_change">骨长变化／比例</option>
+          <option value="bone_ratio_change">骨段比例变化</option>
+          <option value="joint_bend_deg">关节弯曲／度</option>
+          <option value="freeze_motion">疑似冻结／掌长</option></select
         ><canvas id="chart" width="800" height="100"></canvas
         ><small id="chartInfo"></small>
       </div>
@@ -324,14 +351,18 @@
       windowStart = -Infinity,
       windowEnd = -Infinity,
       loading = false,
+      windowRequest = 0,
       generation = 0,
       issues = [],
       reviewStarted = performance.now(),
-      stopAt = null;
+      stopAt = null,
+      savingReview = false;
+    let dashboard = null;
     const text = (id, value) => {
       $(id).textContent = value;
     };
     const QC_BASE = "/hand-qc";
+    const pendingGets = new Set();
     window.addEventListener("message", (event) => {
       if (
         event.origin === location.origin &&
@@ -348,6 +379,9 @@
       return QC_BASE + value.pathname + value.search;
     }
     async function api(url, body) {
+      const controller = body ? null : new AbortController();
+      if (controller) pendingGets.add(controller);
+      try {
       const response = await fetch(
         scoped(url),
         body
@@ -359,15 +393,16 @@
               },
               body: JSON.stringify(body),
             }
-          : {},
+          : { signal: controller.signal },
       );
       const value = await response.json();
       if (!response.ok) throw Error(value.error || response.status);
       return value;
+      } finally { if (controller) pendingGets.delete(controller); }
     }
     function run(fn) {
       return (...args) =>
-        Promise.resolve(fn(...args)).catch((e) => text("notice", e.message));
+        Promise.resolve(fn(...args)).catch((e) => { if (e.name !== "AbortError") text("notice", e.message); });
     }
     function option(id, value, label) {
       const item = document.createElement("option");
@@ -381,8 +416,9 @@
     function timeNow() {
       return video.currentTime + origin();
     }
-    async function loadWindow(t) {
-      if (loading) return;
+    async function loadWindow(t, force = false) {
+      if (loading && !force) return;
+      const ticket = ++windowRequest;
       loading = true;
       const gen = generation,
         sid = report.source_id;
@@ -392,7 +428,7 @@
         const value = await api(
           `/api/frames?id=${encodeURIComponent(sid)}&start=${start}&end=${end}`,
         );
-        if (gen !== generation) return;
+        if (gen !== generation || ticket !== windowRequest) return;
         frames = value.frames;
         windowStart = start;
         windowEnd = end;
@@ -401,8 +437,9 @@
           text("notice", "窗口超出帧数上限，后续按时间继续加载。");
         }
         chart();
+        dashboard?.setFrames(frames, windowStart, windowEnd);
       } finally {
-        loading = false;
+        if (ticket === windowRequest) loading = false;
       }
     }
     function draw(row) {
@@ -411,6 +448,11 @@
       canvas.height = video.videoHeight || report?.vision?.video?.height || 360;
       $("stage").style.aspectRatio = `${canvas.width}/${canvas.height}`;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const original = $("originalFrame"), originalCtx = original.getContext("2d");
+      original.width = canvas.width; original.height = canvas.height;
+      const picture = video.paused && pinnedFrame && $("still").style.display === "block" ? $("still") : video;
+      try { originalCtx.drawImage(picture, 0, 0, original.width, original.height); } catch (_) { /* 等待媒体解码 */ }
+      dashboard?.draw(row);
       if (!row) {
         text("frameInfo", "当前时间没有已加载的对齐标注");
         return;
@@ -418,7 +460,7 @@
       for (const hand of row.hands) {
         const points = hand.projected;
         if (!$("showPred").checked || !points) continue;
-        const color = hand.side === "left" ? "#64f1a4" : "#69b8ff";
+        const color = hand.side === "left" ? "#42b8ff" : "#ff6a62";
         ctx.strokeStyle = color;
         ctx.fillStyle = color;
         ctx.lineWidth = Math.max(2, canvas.width / 600);
@@ -428,6 +470,7 @@
           if (!p) continue;
           if (parents[j] >= 0) {
             const q = points[parents[j]];
+            if (!q) continue;
             ctx.beginPath();
             ctx.moveTo(p[0], p[1]);
             ctx.lineTo(q[0], q[1]);
@@ -514,7 +557,7 @@
       );
       draw(row);
       $("stage").scrollIntoView({ block: "nearest", inline: "nearest" });
-      await loadWindow(row.timestamp_s);
+      await loadWindow(row.timestamp_s, true);
     }
     async function step(delta) {
       if (!current) return seekFrame({ timestamp: report.start_s });
@@ -546,7 +589,7 @@
       );
       const max = Math.max(...values, 1e-6);
       for (let h = 0; h < 2; h++) {
-        g.strokeStyle = h ? "#69b8ff" : "#64f1a4";
+        g.strokeStyle = h ? "#ff6a62" : "#42b8ff";
         g.beginPath();
         let active = false;
         for (const f of frames) {
@@ -640,8 +683,14 @@
       listEvents();
     }
     async function selectSource() {
+      if (savingReview) { $("source").value = report.source_id; throw Error("正在保存复核，请稍后切换视频。"); }
+      for (const controller of pendingGets) controller.abort();
       eventPage = 0;
       generation++;
+      windowRequest++;
+      const gen = generation;
+      loading = false;
+      dashboard?.clear();
       frames = [];
       windowStart = -Infinity;
       windowEnd = -Infinity;
@@ -654,16 +703,25 @@
       issues = [];
       stopAt = null;
       video.pause();
+      video.removeAttribute("src"); video.load();
+      report = null;
+      $("still").removeAttribute("src");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const original = $("originalFrame"); original.getContext("2d").clearRect(0, 0, original.width, original.height);
       $("still").style.display = "none";
-      report = await api(
+      const nextReport = await api(
         "/api/source?id=" + encodeURIComponent($("source").value),
       );
+      if (gen !== generation) return;
+      report = nextReport;
+      dashboard?.setSource(report);
       video.src = scoped(
         "/api/video?id=" + encodeURIComponent(report.source_id),
       );
       text(
         "notice",
-        `${name(report.status)}（执行状态，不是合格结论）\n${report.errors.join("\n")}\n${report.vision?.projection?.notice || ""}`,
+        [`${name(report.status)}（执行状态，不是合格结论）`, ...report.errors,
+         report.vision?.projection?.enabled ? "针孔投影可用；蓝色左手、红色右手，虚线为补全。" : report.vision?.projection?.notice].filter(Boolean).join(" · "),
       );
       text("details", "选择候选事件；也可以直接检查完整视频。");
       $("auditStart").value = report.start_s ?? 0;
@@ -691,11 +749,16 @@
       };
     }
     async function save(body) {
+      if (savingReview) throw Error("复核正在保存，请稍候。");
+      savingReview = true;
+      $("source").disabled = true;
+      try {
       await api("/api/review", body);
       reviews = await api("/api/reviews");
       reviewStarted = performance.now();
       text("notice", "复核已保存。原始视频和标注未修改。");
       listEvents();
+      } finally { savingReview = false; $("source").disabled = false; }
     }
     function renderIssues() {
       const target = $("issues");
@@ -803,10 +866,18 @@
     });
     $("source").onchange = run(selectSource);
     $("still").onerror = () => {
+      if (!$("still").getAttribute("src")) return;
       text("notice", "指定帧解码失败，不能作为逐帧证据。");
       $("still").style.display = "none";
     };
     run(async () => {
+      try {
+        const module = await import("/hand-qc/static/dashboard.js");
+        dashboard = await module.createDashboard({api, scoped, getState: () => ({batch, report, frames, current}),
+          seekFrame, selectSource: async (sid) => { $("source").value = sid; await selectSource(); }});
+      } catch (error) { text("sceneStatus", `3D 视图未加载：${error.message}。仍可查看视频和复核。`); }
+      // 同步控制紧邻四区，原有人工复核区留在下方。
+      $("geometryDashboard").before($("play").closest(".panel"));
       batch = await api("/api/batch");
       activeRun = batch.run_id;
       history.replaceState(

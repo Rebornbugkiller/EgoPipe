@@ -27,9 +27,43 @@ from .common import (
     timeline,
     write_json,
 )
+from .crop_pool import acquire_crop_pool, validate_crop_pool
 from .feed import BytePrefetch, FeedRuntime, PinnedBatchPool, byte_size
 from .prefetch import BoundedPrefetch
 from .progress import ProgressRecorder
+
+
+def crop_keypoints_to_pixels(
+    crop_keypoints: np.ndarray, center: np.ndarray, box_size: float, *, right: bool,
+) -> np.ndarray:
+    """把模型裁切坐标还原到整幅校正图像，左手只在这里镜像一次。"""
+    keypoints = np.asarray(crop_keypoints, dtype=np.float64).copy()
+    center = np.asarray(center, dtype=np.float64)
+    if keypoints.shape != (21, 2) or center.shape != (2,) or not np.isfinite(box_size) or box_size <= 0:
+        raise BackendError("WiLoR 裁切坐标必须为 21×2，中心为二维，尺寸为有限正数")
+    if not right:
+        keypoints[:, 0] *= -1
+    pixels = keypoints * box_size + center
+    if not np.isfinite(pixels).all():
+        raise BackendError("WiLoR 返回非有限裁切坐标")
+    return pixels
+
+
+def translation_system(
+    joints: np.ndarray, normalized_keypoints: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """构造 21 对 3D/2D 点的平移方程；输入 2D 为 (像素-主点)/焦距。"""
+    joints = np.asarray(joints, dtype=np.float64)
+    normalized = np.asarray(normalized_keypoints, dtype=np.float64)
+    if joints.shape != (21, 3) or normalized.shape != (21, 2):
+        raise BackendError("平移方程需要 21×3 关节和 21×2 归一化图像坐标")
+    if not np.isfinite(joints).all() or not np.isfinite(normalized).all():
+        raise BackendError("WiLoR 返回非有限坐标")
+    system = np.zeros((42, 3))
+    system[0::2, 0], system[1::2, 1] = 1, 1
+    system[0::2, 2], system[1::2, 2] = -normalized[:, 0], -normalized[:, 1]
+    target = (normalized * joints[:, 2:3] - joints[:, :2]).reshape(-1)
+    return system, target
 
 
 def camera_space_hand(
@@ -54,16 +88,12 @@ def camera_space_hand(
     if not right:
         reflection = np.diag([-1.0, 1.0, 1.0])
         joints = joints @ reflection
-        keypoints[:, 0] *= -1
         orientation = reflection @ orientation @ reflection
-    pixels = keypoints * box_size + np.asarray(center)
+    pixels = crop_keypoints_to_pixels(keypoints, center, box_size, right=right)
     normalized = (pixels - [camera["cx"], camera["cy"]]) / [camera["fx"], camera["fy"]]
     if not np.isfinite(joints).all() or not np.isfinite(normalized).all():
         raise BackendError("WiLoR 返回非有限坐标")
-    system = np.zeros((42, 3))
-    system[0::2, 0], system[1::2, 1] = 1, 1
-    system[0::2, 2], system[1::2, 2] = -normalized[:, 0], -normalized[:, 1]
-    target = (normalized * joints[:, 2:3] - joints[:, :2]).reshape(-1)
+    system, target = translation_system(joints, normalized)
     translation, _, rank, _ = np.linalg.lstsq(system, target, rcond=None)
     points = joints + translation
     if rank != 3 or np.any(points[:, 2] <= 1e-6):
@@ -174,6 +204,10 @@ class WiLoRBackend:
         return self.run_with_metrics(request)[0]
 
     def run_with_metrics(self, request: dict[str, Any]):
+        try:
+            validate_crop_pool(self.config)
+        except ValueError as exc:
+            raise BackendError(str(exc)) from exc
         enabled = self.config.get("cooperative_feed", False)
         if type(enabled) is not bool:
             raise BackendError("cooperative_feed 必须是布尔值")
@@ -183,6 +217,11 @@ class WiLoRBackend:
             raise BackendError("crop_inplace_candidate 必须是布尔值")
         if self.config.get("crop_inplace_candidate", False) and not self.config.get("crop_identity_candidate", False):
             raise BackendError("crop_inplace_candidate 需要同时启用 crop_identity_candidate")
+        workspace = self.config.get("crop_workspace_candidate", False)
+        if type(workspace) is not bool or (workspace and not self.config.get("crop_inplace_candidate", False)):
+            raise BackendError("crop_workspace_candidate 必须是布尔值，且需要 crop_inplace_candidate")
+        if workspace and (enabled or request.get("feed_mode") == "candidate"):
+            raise BackendError("crop_workspace_candidate 尚不支持 cooperative_feed")
         mode = request.get("feed_mode")
         if mode is not None and mode not in {"baseline", "candidate"}:
             raise BackendError("feed_mode 仅接受微基准 baseline/candidate")
@@ -254,6 +293,7 @@ class WiLoRBackend:
         identity_stats = None
         identity_enabled = self.config.get("crop_identity_candidate", False)
         inplace_enabled = self.config.get("crop_inplace_candidate", False)
+        workspace_enabled = self.config.get("crop_workspace_candidate", False)
         if identity_enabled:
             from .crop_identity import identity_dataset_candidate
             from .crop_memory import CropMemoryAuditError
@@ -262,6 +302,7 @@ class WiLoRBackend:
             try:
                 dataset_class, identity_audit, identity_stats = identity_dataset_candidate(
                     dataset_class, AUDITED_FILTER_SOURCES, **({"inplace": True} if inplace_enabled else {}),
+                    **({"workspace": True} if workspace_enabled else {}),
                 )
             except CropMemoryAuditError as exc:
                 raise BackendError(f"WiLoR 恒等裁切候选审计失败：{exc}") from exc
@@ -354,6 +395,7 @@ class WiLoRBackend:
                        decoder_thread_type="AUTO" if decoder_threads else "default",
                        crop_identity_candidate=identity_enabled,
                        crop_inplace_candidate=inplace_enabled,
+                       crop_workspace_candidate=workspace_enabled,
                        crop_queue_wait_sum_s=0.0, result_to_cpu_sum_s=0.0)
 
         def crop(dataset, item, submitted_at=None):
@@ -636,7 +678,15 @@ class WiLoRBackend:
             prefetch = BoundedPrefetch(prepare_frames, prefetch_frames) if prefetch_frames else None
         progress.prefetch = prefetch
         frame_context = prefetch if prefetch else nullcontext(prepare_frames())
-        pool = feed.crop_pool if feed else (ThreadPoolExecutor(max_workers=crop_workers) if crop_workers else None)
+        if feed:
+            pool = feed.crop_pool
+            if self.config.get("crop_pool") is not None:
+                metrics["crop_pool"] = dict(self.config["crop_pool"])
+        elif self.config.get("crop_pool") is not None:
+            pool = acquire_crop_pool(self.config)
+            metrics["crop_pool"] = dict(self.config["crop_pool"])
+        else:
+            pool = ThreadPoolExecutor(max_workers=crop_workers) if crop_workers else None
         frame_leases = []
         try:
             with frame_context as frames:
@@ -700,6 +750,9 @@ class WiLoRBackend:
             if identity_stats is not None:
                 identity_snapshot = identity_stats.snapshot()
                 metrics.update(
+                    crop_workspace_allocations=identity_snapshot.get("workspace_allocations", 0),
+                    crop_workspace_reuses=identity_snapshot.get("workspace_reuses", 0),
+                    crop_workspace_fallback_calls=identity_snapshot.get("workspace_fallback_calls", 0),
                     crop_identity_calls=identity_snapshot["identity_calls"],
                     crop_inplace_calls=identity_snapshot.get("inplace_calls", 0),
                     crop_gaussian_calls=identity_snapshot["gaussian_calls"],

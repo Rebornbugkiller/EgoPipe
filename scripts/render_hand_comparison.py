@@ -20,9 +20,12 @@ from ego_pipeline.review import _json, _probe_video, _project_joints, _projectio
 def render_comparison(
     source: Path, raw_path: Path, filtered_path: Path, calibration: Path, output: Path,
     start_s: float = 0, end_s: float | None = None, crop: tuple[int, int, int, int] | None = None,
+    timestamp_map: Path | None = None,
 ) -> dict:
     """双栏相同画面、不同骨架；时间参数相对视频首帧，不改变输入文件。"""
     inputs = [p.resolve(strict=True) for p in (source, raw_path, filtered_path, calibration)]
+    if timestamp_map is not None:
+        inputs.append(timestamp_map.resolve(strict=True))
     output = output.resolve()
     if output in inputs or output.exists() or output.with_suffix('.json').exists():
         raise ValueError("对照视频需要新文件名，不能覆盖输入或已有结果")
@@ -33,6 +36,32 @@ def render_comparison(
         raise ValueError("对照时间轴必须精确一致")
     if not len(raw.timestamps_s):
         raise ValueError("空轨迹无法回放")
+    mapping, mapping_report = None, None
+    if timestamp_map is not None:
+        with np.load(timestamp_map, allow_pickle=False) as data:
+            if not {"source_timestamps_s", "preview_timestamps_s"} <= set(data.files):
+                raise ValueError("时间映射必须包含 source_timestamps_s 和 preview_timestamps_s")
+            source_times = np.asarray(data["source_timestamps_s"])
+            preview_times = np.asarray(data["preview_timestamps_s"])
+        if any(value.shape != raw.timestamps_s.shape or value.dtype.kind not in "fi"
+               or not np.isfinite(value).all() or np.any(np.diff(value) <= 0)
+               for value in (source_times, preview_times)):
+            raise ValueError("时间映射必须是与标注等长、有限且严格递增的一维时间轴")
+        if not np.array_equal(source_times, raw.timestamps_s):
+            raise ValueError("时间映射的原视频 PTS 与标注必须逐位一致")
+        relative_error = float(np.max(np.abs(
+            (source_times - source_times[0]) - (preview_times - preview_times[0])
+        )))
+        if relative_error > 2e-6:
+            raise ValueError("时间映射改变了原视频相对间隔，最大误差不能超过 2 微秒")
+        mapping = preview_times
+        mapping_report = {
+            "sha256": file_digest(inputs[-1]), "frame_count": len(source_times),
+            "source_first_pts_s": float(source_times[0]), "preview_first_pts_s": float(preview_times[0]),
+            "source_minus_preview_first_pts_s": float(source_times[0] - preview_times[0]),
+            "relative_pts_max_error_s": relative_error, "relative_pts_tolerance_s": 2e-6,
+            "decoded_preview_pts_max_error_s": 0.0,
+        }
     probe = _probe_video(source)
     projection = _projection(_json(calibration), probe)
     if not projection["enabled"]:
@@ -48,7 +77,7 @@ def render_comparison(
     font = _font(None, 22)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name("." + output.stem + ".partial.mp4")
-    first, pts, snapshots = None, [], []
+    first, pts, source_pts, snapshots = None, [], [], []
     started = time.perf_counter()
     try:
         with av.open(str(source)) as decoded, av.open(str(temporary), "w") as encoded:
@@ -62,13 +91,24 @@ def render_comparison(
                 if frame.pts is None or frame.time_base is None:
                     raise ValueError("视频缺少 PTS")
                 timestamp = float(frame.pts * frame.time_base)
-                if i >= len(raw.timestamps_s) or abs(raw.timestamps_s[i] - timestamp) > 1e-9:
+                if i >= len(raw.timestamps_s):
+                    raise ValueError("视频帧数超过标注时间轴")
+                expected_timestamp = raw.timestamps_s[i] if mapping is None else mapping[i]
+                if abs(expected_timestamp - timestamp) > 1e-9:
                     raise ValueError("视频帧与标注 PTS 不一致")
-                elapsed = timestamp - raw.timestamps_s[0]
+                source_timestamp = float(raw.timestamps_s[i]) if mapping is not None else timestamp
+                if mapping_report is not None:
+                    mapping_report["decoded_preview_pts_max_error_s"] = max(
+                        mapping_report["decoded_preview_pts_max_error_s"], abs(expected_timestamp - timestamp),
+                    )
+                elapsed = source_timestamp - raw.timestamps_s[0]
                 if elapsed < start_s:
                     continue
                 if end_s is not None and elapsed >= end_s:
-                    break
+                    if mapping is None:
+                        break
+                    # 映射即使只渲染中间几帧，也要核对完整预览，防止末尾掉帧被隐藏。
+                    continue
                 first = frame.pts * frame.time_base if first is None else first
                 base = Image.fromarray(frame.to_ndarray(format="rgb24")).crop(box).resize((width, height))
                 canvas = Image.new("RGB", (2 * width, height + footer), (15, 22, 32))
@@ -93,8 +133,10 @@ def render_comparison(
                     canvas.paste(panel, (column * width, 0))
                     draw = ImageDraw.Draw(canvas)
                     draw.text((column * width + 12, height + 5), label, font=font, fill="white")
-                    draw.text((column * width + 12, height + 36),
-                              f"{elapsed:.3f}s | 帧 {i} | 原帧率 | 无真值，平滑不等于准确", font=font, fill="white")
+                    text = f"{elapsed:.3f}s | 帧 {i} | 原帧率 | 无真值，平滑不等于准确"
+                    if mapping is not None:
+                        text = f"{elapsed:.3f}s | 源PTS {source_timestamp:.6f}s | 帧 {i} | 无真值"
+                    draw.text((column * width + 12, height + 36), text, font=font, fill="white")
                 if len(pts) == 0 or (len(snapshots) < 6 and elapsed >= start_s + 10 * len(snapshots)):
                     snap = output.with_name(output.stem + f"-frame-{i:05d}.jpg")
                     canvas.save(snap, quality=90)
@@ -105,9 +147,10 @@ def render_comparison(
                 for packet in target.encode(result):
                     encoded.mux(packet)
                 pts.append(timestamp)
+                source_pts.append(source_timestamp)
             if not pts:
                 raise ValueError("该时间范围没有视频帧")
-            if end_s is None and i + 1 != len(raw.timestamps_s):
+            if (end_s is None or mapping is not None) and i + 1 != len(raw.timestamps_s):
                 raise ValueError("视频结束但标注未完整覆盖")
             for packet in target.encode():
                 encoded.mux(packet)
@@ -122,14 +165,16 @@ def render_comparison(
         temporary.unlink(missing_ok=True)
         raise
     report = {
-        "frame_count": len(pts), "source_first_pts_s": pts[0], "source_last_pts_s": pts[-1],
+        "frame_count": len(pts), "source_first_pts_s": source_pts[0], "source_last_pts_s": source_pts[-1],
         "output_pts_max_error_s": float(np.max(np.abs(actual - expected))),
         "source_fps": probe["fps"], "crop_xyxy": list(box), "audio_included": False,
         "wall_seconds": time.perf_counter() - started,
-        "input_sha256": dict(zip(("video", "raw_hands", "filtered_hands", "calibration"),
+        "input_sha256": dict(zip(("video", "raw_hands", "filtered_hands", "calibration", "timestamp_map"),
                                  (file_digest(p) for p in inputs))),
         "snapshots": snapshots, "note": "原始与候选使用相同源帧和固定内参；投影回放不是精度验证。",
     }
+    if mapping_report is not None:
+        report.update(timestamp_mapping=mapping_report, preview_first_pts_s=pts[0], preview_last_pts_s=pts[-1])
     output.with_suffix(".json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return report
 
@@ -141,9 +186,11 @@ def main():
     parser.add_argument("--start-s", type=float, default=0)
     parser.add_argument("--end-s", type=float)
     parser.add_argument("--crop", nargs=4, type=int)
+    parser.add_argument("--timestamp-map", type=Path, help="显式原视频/归零预览 PTS 映射，不改变标注时间")
     args = parser.parse_args()
     print(json.dumps(render_comparison(args.source, args.raw, args.filtered, args.calibration,
-                                     args.output, args.start_s, args.end_s, args.crop), ensure_ascii=False))
+                                     args.output, args.start_s, args.end_s, args.crop,
+                                     timestamp_map=args.timestamp_map), ensure_ascii=False))
 
 
 if __name__ == "__main__":

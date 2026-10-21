@@ -84,7 +84,7 @@ class IdentityStatistics:
             return dict(self._values)
 
 
-def identity_gaussian(image, *, sigma, channel_axis, preserve_range, gaussian, statistics, inplace=False):
+def identity_gaussian(image, *, sigma, channel_axis, preserve_range, gaussian, statistics, inplace=False, workspace=None):
     """仅对审核过的输入做 uint8 -> float64 恒等转换，其他情况走原函数。"""
     started = time.perf_counter()
     valid_input = (type(image) is np.ndarray and image.dtype == np.uint8
@@ -96,7 +96,7 @@ def identity_gaussian(image, *, sigma, channel_axis, preserve_range, gaussian, s
     radius = int(scaled_radius) if math.isfinite(scaled_radius) else None
     if valid_input and radius == 0:
         conversion_started = time.perf_counter()
-        result = image.astype(np.float64, copy=True)
+        result = workspace.cast(image) if workspace else image.astype(np.float64, copy=True)
         conversion_seconds = time.perf_counter() - conversion_started
         statistics.record(calls=1, identity_calls=1,
                           identity_conversion_seconds=conversion_seconds,
@@ -105,7 +105,7 @@ def identity_gaussian(image, *, sigma, channel_axis, preserve_range, gaussian, s
 
     if inplace and valid_input and radius is not None and radius > 0:
         conversion_started = time.perf_counter()
-        working = image.astype(np.float64, copy=True)
+        working = workspace.cast(image) if workspace else image.astype(np.float64, copy=True)
         conversion_seconds = time.perf_counter() - conversion_started
         gaussian_started = time.perf_counter()
         try:
@@ -131,7 +131,7 @@ def identity_gaussian(image, *, sigma, channel_axis, preserve_range, gaussian, s
                           wall_seconds=time.perf_counter() - started)
 
 
-def identity_dataset_candidate(dataset_class: type, expected_filter_sources: dict, *, inplace=False):
+def identity_dataset_candidate(dataset_class: type, expected_filter_sources: dict, *, inplace=False, workspace=False):
     """克隆已锁定的官方 getitem，只替换其中唯一的 Gaussian 调用。"""
     _, original_audit = readonly_dataset_candidate(dataset_class)
     original = dataset_class.__getitem__
@@ -143,14 +143,20 @@ def identity_dataset_candidate(dataset_class: type, expected_filter_sources: dic
     if type(inplace) is not bool:
         raise CropMemoryAuditError("inplace 必须为布尔值")
     inplace_audit = audit_inplace_runtime(gaussian) if inplace else None
+    if type(workspace) is not bool or (workspace and not inplace):
+        raise CropMemoryAuditError("工作区复用需要启用正半径数组复用，且开关必须是布尔值")
     statistics = IdentityStatistics()
+    pool = None
+    if workspace:
+        from .crop_workspace import CropWorkspace
+        pool = CropWorkspace(statistics)
     original_warp = namespace["generate_image_patch_cv2"]
     original_tensor = namespace["convert_cvimg_to_tensor"]
 
     def filtered(image, *, sigma, channel_axis, preserve_range):
         return identity_gaussian(image, sigma=sigma, channel_axis=channel_axis,
                                  preserve_range=preserve_range, gaussian=gaussian,
-                                 statistics=statistics, inplace=inplace)
+                                 statistics=statistics, inplace=inplace, workspace=pool)
 
     def timed_warp(*args, **kwargs):
         started = time.perf_counter()
@@ -211,4 +217,8 @@ def identity_dataset_candidate(dataset_class: type, expected_filter_sources: dic
                      positive_radius_fastpath="float64_working_array_as_out",
                      gaussian_timing_includes_positive_conversion=True)
         audit["unchanged"] = [item for item in audit["unchanged"] if item != "nonzero-radius Gaussian"]
+    if pool is not None:
+        new_class = pool.wrap(new_class)
+        audit.update(workspace_reuse=True, workspace_max_bytes_per_thread=pool.max_bytes,
+                     workspace_scope="one getitem lease per thread; result alias rejected")
     return new_class, audit, statistics

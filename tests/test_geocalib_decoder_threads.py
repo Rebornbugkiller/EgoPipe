@@ -92,9 +92,14 @@ def test_geocalib_threads_only_come_from_model_config(configured, tmp_path, monk
     if configured:
         config["decoder_threads"] = configured
     request = {"timestamps_s": np.arange(16) / 60, "frame_start": 0, "frame_end": 16,
-               "decoder_threads": 99, "output_dir": str(tmp_path)}
-    geocalib.GeoCalibBackend(config).run(request)
-    assert reads == ([{"decoder_threads": configured}] if configured else [{}])
+               "decoder_threads": 99, "decoder_flush_on_close": False, "output_dir": str(tmp_path)}
+    backend = geocalib.GeoCalibBackend(config)
+    backend.run(request)
+    expected = {"decoder_flush_on_close": True}
+    if configured:
+        expected["decoder_threads"] = configured
+    assert reads == [expected]
+    assert backend.last_metrics["decoder_flush_on_close"] is True
     assert calls[0][0].shape == (8, 3, 96, 96)
     assert calls[0][1] == {"camera_model": "pinhole", "shared_intrinsics": True}
 
@@ -119,20 +124,23 @@ def test_geocalib_real_decode_preserves_samples_pixels_pts_and_model_order(
         yield from rows
 
     monkeypatch.setattr(geocalib, "iter_video_frames", capture)
-    for threads in (0, 4):
+    for threads, flush in ((0, False), (0, None), (4, False), (4, None)):
         config = {"weights": str(weights), "device": "cpu", "decoder_threads": threads}
+        if flush is not None:
+            config["decoder_flush_on_close"] = flush
         backend = geocalib.GeoCalibBackend(config)
-        backend.run({**request, "output_dir": str(tmp_path / str(threads))})
+        backend.run({**request, "output_dir": str(tmp_path / f"{threads}-{flush}")})
+        assert backend.last_metrics["decoder_flush_on_close"] is (flush is None)
 
     indices = np.linspace(start, end - 1, min(end - start, 8), dtype=int).tolist()
-    assert [row[0] for row in reads[0]] == indices
-    assert [row[0] for row in reads[1]] == indices
-    for old, new in zip(reads[0], reads[1]):
-        assert old[:2] == new[:2]
-        np.testing.assert_array_equal(old[2], new[2])
-    np.testing.assert_array_equal(calls[0][0], calls[1][0])
-    assert calls[0][1] == calls[1][1] == {"camera_model": "pinhole", "shared_intrinsics": True}
-    assert len(calls) == 2
+    for candidate, call in zip(reads, calls, strict=True):
+        assert [row[0] for row in candidate] == indices
+        for old, new in zip(reads[0], candidate, strict=True):
+            assert old[:2] == new[:2]
+            np.testing.assert_array_equal(old[2], new[2])
+        np.testing.assert_array_equal(calls[0][0], call[0])
+        assert call[1] == {"camera_model": "pinhole", "shared_intrinsics": True}
+    assert len(calls) == 4
 
 
 def test_geocalib_still_rejects_wrong_pts_between_unselected_frames(tmp_path, monkeypatch):
@@ -180,3 +188,86 @@ def test_geocalib_seed_is_applied_only_when_configured(tmp_path, monkeypatch):
 
     geocalib.GeoCalibBackend({"weights": str(weights), "device": "cpu", "seed": 12345}).run(request())
     assert installed == {"manual_seed": 12345, "manual_seed_all": 12345}
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None, [], {}, np.bool_(True)])
+def test_geocalib_rejects_non_boolean_flush_before_decode_or_model(tmp_path, monkeypatch, value):
+    def unexpected(*args, **kwargs):
+        pytest.fail("非法清理配置不应解码或导入模型")
+
+    monkeypatch.setattr(geocalib, "iter_video_frames", unexpected)
+    monkeypatch.setattr(geocalib, "dependency", unexpected)
+    with pytest.raises(BackendError, match="decoder_flush_on_close"):
+        geocalib.GeoCalibBackend({"decoder_flush_on_close": value}).run({
+            "timestamps_s": [0.0, .1], "frame_start": 0, "frame_end": 2,
+            "output_dir": str(tmp_path),
+        })
+
+
+@pytest.mark.parametrize("configured", [None, False, True])
+@pytest.mark.parametrize("sampled_seek", [False, True])
+def test_geocalib_both_decoder_paths_consume_chosen_flush_policy_and_same_eight_indices(
+    tmp_path, monkeypatch, configured, sampled_seek,
+):
+    from ego_pipeline.backends import sampled_frames
+
+    weights = tmp_path / "weights.tar"
+    weights.write_bytes(b"CPU test only")
+    calls, reads = [], []
+    install_cpu_model(monkeypatch, calls)
+
+    def read(request, selected, *, decoder_threads=0, decoder_flush_on_close=False):
+        reads.append((sorted(selected), decoder_threads, decoder_flush_on_close))
+        return ((index, np.full((96, 96, 3), index, np.uint8)) for index in sorted(selected))
+
+    monkeypatch.setattr(geocalib, "iter_video_frames", read)
+    monkeypatch.setattr(sampled_frames, "iter_sampled_video_frames", read)
+    config = {"weights": str(weights), "device": "cpu", "sampled_seek": sampled_seek}
+    if configured is not None:
+        config["decoder_flush_on_close"] = configured
+    expected = configured is not False
+    backend = geocalib.GeoCalibBackend(config)
+    backend.run({"timestamps_s": np.arange(16) / 60, "frame_start": 0, "frame_end": 16,
+                 "decoder_flush_on_close": not expected, "output_dir": str(tmp_path)})
+    indices = np.linspace(0, 15, 8, dtype=int).tolist()
+    assert reads == [(indices, 0, expected)]
+    assert backend.last_metrics["decoder_flush_on_close"] is expected
+    assert backend.last_metrics["sampled_frames"] == 8
+    np.testing.assert_array_equal(calls[0][0][:, 0, 0, 0], np.asarray(indices, np.float32) / 255)
+
+
+@pytest.mark.parametrize("configured", [None, False, True])
+def test_geocalib_flushes_before_iterator_and_container_teardown(tmp_path, monkeypatch, configured):
+    from test_decoder_cleanup import fake_video
+
+    request, events = fake_video(monkeypatch, tmp_path)
+    weights = tmp_path / "weights.tar"
+    weights.write_bytes(b"CPU test only")
+    calls = []
+    install_cpu_model(monkeypatch, calls)
+    config = {"weights": str(weights), "device": "cpu"}
+    if configured is not None:
+        config["decoder_flush_on_close"] = configured
+    backend = geocalib.GeoCalibBackend(config)
+    backend.run({**request, "output_dir": str(tmp_path)})
+    if configured is False:
+        assert events == [("decode", 0), ("decode", 1), ("decode", 2), "container.close"]
+    else:
+        assert events == [("decode", 0), ("decode", 1), "flush", "iterator.close", "container.close"]
+    assert calls[0][0].shape[0] == 2
+
+
+def test_geocalib_cleanup_failure_prevents_model_calibration_and_success(tmp_path, monkeypatch):
+    from test_decoder_cleanup import fake_video
+
+    request, events = fake_video(monkeypatch, tmp_path, flush_error=RuntimeError("flush failed"))
+    weights = tmp_path / "weights.tar"
+    weights.write_bytes(b"CPU test only")
+    calls = []
+    install_cpu_model(monkeypatch, calls)
+    with pytest.raises(BackendError, match="收尾失败"):
+        geocalib.GeoCalibBackend({"weights": str(weights), "device": "cpu"}).run({
+            **request, "output_dir": str(tmp_path),
+        })
+    assert calls == []
+    assert events[-3:] == ["flush", "iterator.close", "container.close"]

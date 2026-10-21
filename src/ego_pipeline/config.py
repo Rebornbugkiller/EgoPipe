@@ -18,6 +18,8 @@ DEFAULTS: dict[str, Any] = {
     "streaming": {
         "active_sessions": 14,
         "in_flight": 16,
+        "in_flight_geometry": None,
+        "in_flight_cpu": None,
         "geometry_slots": 7,
         "geometry_stage_slots": {},
         "geometry_priority_stages": [],
@@ -30,6 +32,7 @@ DEFAULTS: dict[str, Any] = {
         "deadline_epoch": None,
     },
     "resident_policy": {},
+    "geometry": {"tasks_per_gpu": None, "shared_crop_cpus": 0},
     "task_key_version": 1,
     "task_store_root": None,
     "cluster": {},
@@ -40,6 +43,7 @@ DEFAULTS: dict[str, Any] = {
         "hand_chunk_s": 15,
         "max_split_depth": 2,
         "source_slots": 2,
+        "source_prepare_ahead": 0,
         "motion_precheck": {"enabled": True},
     },
     "ray_address": None,
@@ -108,6 +112,10 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for key in ("active_sessions", "in_flight", "geometry_slots", "cpu_slots", "fingerprint_slots", "cpu_budget"):
         if not isinstance(streaming[key], int) or streaming[key] < 1:
             raise ValueError(f"streaming.{key} 必须为正整数")
+    for key in ("in_flight_geometry", "in_flight_cpu"):
+        value = streaming[key]
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"streaming.{key} 必须为正整数或 null")
     limits = streaming["geometry_stage_slots"]
     if not isinstance(limits, dict) or set(limits) - {"calibration", "camera", "hands"}:
         raise ValueError("geometry_stage_slots 仅支持三个几何阶段")
@@ -132,6 +140,22 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("停止接收新会话的时刻不能晚于硬截止")
     if not isinstance(config["resident_policy"], dict):
         raise ValueError("resident_policy 必须为对象")
+    geometry = config["geometry"]
+    if not isinstance(geometry, dict) or set(geometry) != {"tasks_per_gpu", "shared_crop_cpus"}:
+        raise ValueError("geometry 仅支持 tasks_per_gpu/shared_crop_cpus")
+    concurrency = geometry["tasks_per_gpu"]
+    if concurrency is not None:
+        if type(concurrency) is not int or concurrency not in (1, 2):
+            raise ValueError("geometry.tasks_per_gpu 必须为 1、2 或 null")
+        legacy = source.get("resident_policy", {}).get("cooperative_feed")
+        if legacy is not None and legacy != (concurrency == 2):
+            raise ValueError("geometry.tasks_per_gpu 与 cooperative_feed 冲突")
+        config["resident_policy"]["cooperative_feed"] = concurrency == 2
+        config["stages"]["hands"]["max_concurrent_requests"] = concurrency
+    shared = geometry["shared_crop_cpus"]
+    if (type(shared) is not int or shared < 0 or shared >= config["stages"]["hands"]["resources"]["cpus"]
+            or (shared and not config["resident_policy"].get("cooperative_feed"))):
+        raise ValueError("geometry.shared_crop_cpus 必须小于 hands CPU 需求，且仅用于双请求共享池")
     for key in ("ray_num_cpus", "ray_object_store_gb"):
         if config[key] is not None and (not math.isfinite(float(config[key])) or config[key] <= 0):
             raise ValueError(f"{key} 必须为正数或 null")
@@ -189,6 +213,8 @@ def validate_long_video(config: dict[str, Any]) -> None:
         raise ValueError("long_video.max_split_depth 必须为 0 到 2")
     if type(options["source_slots"]) is not int or options["source_slots"] < 1:
         raise ValueError("long_video.source_slots 必须为正整数")
+    if type(options["source_prepare_ahead"]) is not int or options["source_prepare_ahead"] not in (0, 1):
+        raise ValueError("long_video.source_prepare_ahead 必须为 0 或 1")
     if not isinstance(options["motion_precheck"], dict):
         raise ValueError("long_video.motion_precheck 必须为对象")
     if options["enabled"] and config["scheduler"] != "streaming":

@@ -231,3 +231,225 @@ def test_bad_explicit_reset_metadata_fails_instead_of_guessing():
     raw.extras["hand_temporal_break_before"] = np.zeros((8, 2), dtype=int)
     with pytest.raises(GeometryError, match="布尔数组"):
         filter_hand_track(raw)
+
+
+CAMERA = {"fx": 700.0, "fy": 710.0, "cx": 640.0, "cy": 360.0}
+
+
+def _with_observations(track, *, crops=False):
+    points = track.joints_camera
+    pixels = points[..., :2] / points[..., 2:] * [CAMERA["fx"], CAMERA["fy"]] + [CAMERA["cx"], CAMERA["cy"]]
+    if crops:
+        center = np.broadcast_to([600.0, 350.0], (*track.valid.shape, 2)).copy()
+        size = np.full(track.valid.shape, 256.0)
+        crop = (pixels - center[:, :, None]) / size[:, :, None, None]
+        crop[:, 0, :, 0] *= -1
+        track.extras.update(raw_keypoints_2d_crop=crop, crop_center=center, crop_size=size)
+    else:
+        track.extras["raw_keypoints_2d_full"] = pixels
+    return track
+
+
+@pytest.mark.parametrize("method", ["local_poly", "one_euro"])
+def test_ray_filters_depth_separately_without_moving_a_constant_image_ray(method):
+    times = np.arange(180) / 60
+    noisy_depth = 0.7 + 0.012 * np.sin(np.arange(len(times)) * np.pi / 2)
+    positions = np.column_stack((0.2 * noisy_depth, -0.1 * noisy_depth, noisy_depth))
+    raw = _track(times, positions=positions)
+    filtered = filter_hand_track(raw, {"method": method, "translation_space": "ray",
+                                      "depth_window_s": 0.45, "depth": {"beta": 0}})
+    root = filtered.joints_camera[:, 0, 0]
+    np.testing.assert_allclose(root[:, :2] / root[:, 2:3], [[0.2, -0.1]] * len(times), atol=1e-12)
+    assert np.std(np.diff(root[:, 2], n=2)) < np.std(np.diff(noisy_depth, n=2)) * 0.2
+    np.testing.assert_allclose(_lengths(filtered), _lengths(raw), atol=1e-12)
+    assert np.all(root[:, 2] > 0)
+
+
+def test_ray_local_poly_preserves_linear_rays_and_log_depth_on_irregular_pts():
+    times = np.cumsum(np.tile([0.011, 0.018, 0.024, 0.016], 20))
+    z = np.exp(-0.4 + 0.1 * times)
+    roots = np.column_stack(((0.1 + 0.04 * times) * z, -0.01 * times * z, z))
+    raw = _track(times, positions=roots)
+    output = filter_hand_track(raw, {"translation_space": "ray"})
+    np.testing.assert_allclose(output.joints_camera, raw.joints_camera, atol=1e-12)
+
+
+@pytest.mark.parametrize("crops", [False, True])
+def test_joint_solve_preserves_linear_motion_on_irregular_pts_and_left_crop_mirroring(crops):
+    times = np.cumsum(np.tile([0.018, 0.035, 0.047], 40))
+    roots = np.column_stack((0.04 * times, 0.02 * times, 0.7 + 0.03 * times))
+    raw = _with_observations(_track(times, positions=roots), crops=crops)
+    output = filter_hand_track(raw, {"method": "joint_solve"}, {"camera": CAMERA})
+    np.testing.assert_allclose(output.joints_camera, raw.joints_camera, atol=1e-11)
+    np.testing.assert_allclose(_lengths(output), _lengths(raw), atol=1e-12)
+    for key, value in raw.extras.items():
+        np.testing.assert_array_equal(value, output.extras[key])
+        assert not np.shares_memory(value, output.extras[key])
+
+
+def test_joint_solve_defaults_reduce_depth_noise_and_reject_a_bad_2d_keypoint_with_huber():
+    times = np.arange(180) / 30
+    roots = np.column_stack((0.04 * times, 0.02 * times, 0.7 + 0.03 * times))
+    noisy = roots.copy()
+    noisy[:, 2] += np.random.default_rng(3).normal(0, 0.01, len(times))
+    raw = _with_observations(_track(times, positions=noisy))
+    output = filter_hand_track(raw, {"method": "joint_solve"}, CAMERA)
+    assert np.std(output.joints_camera[:, 0, 0, 2] - roots[:, 2]) < np.std(noisy[:, 2] - roots[:, 2]) * 0.8
+    bad = _with_observations(_track(times))
+    bad.extras["raw_keypoints_2d_full"][90, 0, 8] += [200, -100]
+    robust = filter_hand_track(bad, {"method": "joint_solve"}, CAMERA)
+    plain = filter_hand_track(bad, {"method": "joint_solve", "joint_huber_delta_px": 1e6}, CAMERA)
+    robust_error = np.max(np.linalg.norm(robust.joints_camera[:, 0, 0] - bad.joints_camera[:, 0, 0], axis=-1))
+    plain_error = np.max(np.linalg.norm(plain.joints_camera[:, 0, 0] - bad.joints_camera[:, 0, 0], axis=-1))
+    assert robust_error < plain_error * 0.2
+
+
+def test_joint_huber_rejects_whole_frame_outlier_when_sequence_constraint_is_strong():
+    bad = _with_observations(_track(np.arange(180) / 30))
+    bad.extras["raw_keypoints_2d_full"][90, 0] += [200, -100]
+    parameters = {"method": "joint_solve", "joint_acceleration_weight": 1e-4}
+    robust = filter_hand_track(bad, parameters, CAMERA)
+    plain = filter_hand_track(bad, {**parameters, "joint_huber_delta_px": 1e6}, CAMERA)
+    root = bad.joints_camera[:, 0, 0]
+    robust_error = np.max(np.linalg.norm(robust.joints_camera[:, 0, 0] - root, axis=-1))
+    plain_error = np.max(np.linalg.norm(plain.joints_camera[:, 0, 0] - root, axis=-1))
+    assert robust_error < plain_error * 0.2
+
+
+@pytest.mark.parametrize("barrier", [None, "gap_break", "inferred", "long_gap"])
+def test_joint_bridges_only_short_gaps_without_creating_observations(barrier):
+    n = 60
+    times = np.arange(n) / 30
+    if barrier == "long_gap":
+        times[31:] += 0.3
+    raw = _with_observations(_track(times))
+    raw.valid[29:31, 0] = False
+    raw.joints_camera[29:31, 0] = np.nan
+    raw.wrist_rotations_camera[29:31, 0] = np.nan
+    if barrier == "gap_break":
+        raw.extras["hand_temporal_break_before"] = np.zeros((n, 2), dtype=bool)
+        raw.extras["hand_temporal_break_before"][30, 0] = True
+    if barrier == "inferred":
+        raw.inferred[31:, 0] = True
+    output = filter_hand_track(raw, {"method": "joint_solve"}, CAMERA)
+    ids = output.extras["hand_temporal_segment_ids"]
+    assert (ids[28, 0] == ids[31, 0]) == (barrier is None)
+    assert np.all(ids[29:31, 0] == -1)
+    assert np.isnan(output.joints_camera[29:31, 0]).all()
+    np.testing.assert_array_equal(output.valid, raw.valid)
+    np.testing.assert_array_equal(output.inferred, raw.inferred)
+    np.testing.assert_array_equal(output.timestamps_s, raw.timestamps_s)
+
+
+def test_joint_requires_real_inputs_and_does_not_guess_calibration_or_observations():
+    raw = _track(np.arange(20) / 30)
+    with pytest.raises(GeometryError, match="内参"):
+        filter_hand_track(raw, {"method": "joint_solve"})
+    with pytest.raises(GeometryError, match="2D 观测"):
+        filter_hand_track(raw, {"method": "joint_solve"}, CAMERA)
+    _with_observations(raw)
+    raw.extras["raw_keypoints_2d_full"][5, 0, 0] = np.nan
+    with pytest.raises(GeometryError, match="完整有限"):
+        filter_hand_track(raw, {"method": "joint_solve"}, CAMERA)
+
+
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_joint_empty_and_short_tracks_with_explicit_inputs(n):
+    raw = _with_observations(_track(np.arange(n) / 30))
+    output = filter_hand_track(raw, {"method": "joint_solve"}, CAMERA)
+    np.testing.assert_allclose(output.joints_camera, raw.joints_camera, atol=1e-12)
+
+
+@pytest.mark.parametrize("parameters", [
+    {"translation_space": "camera_ray"}, {"depth_window_s": 0}, {"depth": {"beta": -1}},
+    {"bridge_gap_s": -1}, {"joint_acceleration_weight": float("inf")},
+    {"joint_huber_delta_px": 0}, {"joint_irls_iterations": True}, {"joint_irls_iterations": 0},
+    {"joint_irls_iterations": 21}, {"method": "joint_solve", "translation_space": "ray"},
+])
+def test_v2_invalid_parameters_are_rejected(parameters):
+    with pytest.raises(GeometryError):
+        validate_temporal_config(parameters)
+
+
+def test_ray_single_frame_rejects_nonpositive_root_depth():
+    raw = _track([0.0])
+    raw.joints_camera[:, 0, :, 2] -= 1
+    with pytest.raises(GeometryError, match="深度为正"):
+        filter_hand_track(raw, {"translation_space": "ray"})
+
+
+def test_fast_depth_motion_needs_amplitude_acceptance_even_when_peak_time_is_preserved():
+    times = np.arange(181) / 60
+    pulse = 0.12 * np.exp(-0.5 * ((times - 1.5) / 0.08) ** 2)
+    z = 0.7 + pulse
+    raw = _with_observations(_track(times, positions=np.column_stack((0.2 * z, -0.1 * z, z))))
+    ray = filter_hand_track(raw, {"translation_space": "ray", "depth_window_s": 0.45})
+    strong = filter_hand_track(raw, {"method": "joint_solve", "joint_acceleration_weight": 1e-4}, CAMERA)
+    light = filter_hand_track(raw, {"method": "joint_solve", "joint_acceleration_weight": 1e-9}, CAMERA)
+    for track in (ray, strong, light):
+        assert np.argmax(track.joints_camera[:, 0, 0, 2]) == np.argmax(pulse)
+    # “没有延迟”不代表没把真实动作滤掉：强正则会压掉大半峰值。
+    strong_peak = np.max(strong.joints_camera[:, 0, 0, 2] - 0.7)
+    light_peak = np.max(light.joints_camera[:, 0, 0, 2] - 0.7)
+    assert strong_peak < light_peak * 0.5
+    assert light_peak / pulse.max() > 0.9
+    root = ray.joints_camera[:, 0, 0]
+    np.testing.assert_allclose(root[:, :2] / root[:, 2:], [[0.2, -0.1]] * len(times), atol=1e-12)
+    points = ray.joints_camera[:, 0]
+    pixels = points[..., :2] / points[..., 2:] * [CAMERA["fx"], CAMERA["fy"]] + [CAMERA["cx"], CAMERA["cy"]]
+    # ray 保的是腕方向，其他关节投影仍会随深度变化；必须另验收2D贴合。
+    assert np.max(np.linalg.norm(pixels - raw.extras["raw_keypoints_2d_full"][:, 0], axis=-1)) > 1
+
+
+@pytest.mark.parametrize("config, minimum_peak_ratio", [
+    ({"translation_space": "ray"}, 0.90),
+    ({"method": "joint_solve"}, 0.98),
+])
+def test_selected_defaults_preserve_fast_depth_peak_amplitude_and_timing(config, minimum_peak_ratio):
+    parameters = validate_temporal_config(config)
+    assert parameters["depth_window_s"] == 0.3
+    assert parameters["joint_acceleration_weight"] == 1e-10
+    times = np.arange(181) / 60
+    pulse = 0.12 * np.exp(-0.5 * ((times - 1.5) / 0.08) ** 2)
+    z = 0.7 + pulse
+    raw = _with_observations(_track(times, positions=np.column_stack((0.2 * z, -0.1 * z, z))))
+    output = filter_hand_track(raw, config, CAMERA)
+    filtered_pulse = output.joints_camera[:, 0, 0, 2] - 0.7
+    assert np.max(filtered_pulse) / np.max(pulse) >= minimum_peak_ratio
+    assert abs(np.argmax(filtered_pulse) - np.argmax(pulse)) <= 1
+
+
+def test_ray_local_polynomial_does_not_claim_exact_cartesian_linear_motion_invariance():
+    times = np.arange(101) / 60
+    roots = np.column_stack((0.1 + 0.3 * times, -0.1 * times, 0.2 + 0.5 * times))
+    raw = _track(times, positions=roots)
+    output = filter_hand_track(raw, {"translation_space": "ray", "depth_window_s": 0.6})
+    # XYZ匀速对应的log Z和X/Z并非线性；短窗口只是近似，不能宣称逐点不变。
+    assert np.max(np.abs(output.joints_camera[:, 0, 0] - roots)) > 1e-5
+
+
+def test_joint_objective_scales_with_input_geometry_without_reinterpreting_the_scale():
+    times = np.arange(100) / 30
+    roots = np.column_stack((times * 0.03, np.zeros(len(times)),
+                             0.7 + np.random.default_rng(91).normal(0, 0.01, len(times))))
+    raw = _with_observations(_track(times, positions=roots))
+    scaled = copy.deepcopy(raw)
+    scaled.joints_camera *= 1000
+    scaled.scale_status = "relative"
+    parameters = {"method": "joint_solve", "joint_acceleration_weight": 1e-9}
+    output = filter_hand_track(raw, parameters, CAMERA)
+    scaled_output = filter_hand_track(scaled, parameters, CAMERA)
+    np.testing.assert_allclose(scaled_output.joints_camera / 1000, output.joints_camera, atol=1e-11)
+    assert scaled_output.scale_status == "relative"
+
+
+@pytest.mark.parametrize("method", ["local_poly", "one_euro"])
+def test_legacy_xyz_configuration_has_identical_geometry_with_explicit_v2_defaults(method):
+    times = np.arange(80) / 60
+    raw = _track(times, angles=3.0 + times * 0.2,
+                 positions=np.column_stack((times, times * 0.1, 0.7 + 0.01 * np.sin(times * 100))))
+    legacy = filter_hand_track(raw, {"method": method})
+    explicit = filter_hand_track(raw, {"method": method, "translation_space": "xyz", "bridge_gap_s": 0,
+                                       "depth_window_s": 0.9, "depth": {"min_cutoff": 0.1, "beta": 0}})
+    np.testing.assert_array_equal(legacy.joints_camera, explicit.joints_camera)
+    np.testing.assert_array_equal(legacy.wrist_rotations_camera, explicit.wrist_rotations_camera)

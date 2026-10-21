@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .common import BackendError
+from .crop_pool import acquire_crop_pool, validate_crop_pool
 
 
 class FeedCancelled(BackendError):
@@ -117,14 +118,19 @@ class FeedRuntime:
         if type(crop_batches) is not int or crop_batches not in (1, 2):
             raise BackendError("feed_crop_batches 必须是 1 或 2")
         crop_workers = config.get("crop_workers", 4)
-        if crop_workers != 4:
-            raise BackendError("cooperative_feed 固定共享 4 个 CPU 裁切线程")
+        try:
+            shared_pool = validate_crop_pool(config)
+        except ValueError as exc:
+            raise BackendError(str(exc)) from exc
+        if shared_pool is None and crop_workers != 4:
+            raise BackendError("cooperative_feed 非 4 线程时必须声明 crop_pool 节点预算")
         self.max_contexts, self.ready_batches = contexts, ready
         self.crop_batches = crop_batches
         self.budget = ByteBudget(config.get("feed_queue_bytes", 1 << 30),
                                  float(config.get("feed_budget_timeout_s", 30)))
         self.gpu_guard = gpu_guard or nullcontext
-        self.crop_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wilor-shared-crop")
+        self.crop_pool = (acquire_crop_pool(config) if shared_pool is not None else
+                          ThreadPoolExecutor(max_workers=4, thread_name_prefix="wilor-shared-crop"))
         self.post_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wilor-cpu-geometry")
         self.queue = queue.Queue(maxsize=contexts)
         self.admission = threading.BoundedSemaphore(contexts)

@@ -16,7 +16,7 @@ EXECUTION_KEYS = {
     "cooperative_feed", "feed_ready_batches", "feed_pinned_bytes", "feed_queue_bytes", "feed_crop_batches",
     "prepared_frame_cache", "prepared_frame_cache_dir", "prepared_frame_cache_memory_bytes",
     "prepared_frame_cache_max_bytes", "sampled_seek",
-    "crop_inplace_candidate",
+    "crop_inplace_candidate", "crop_workspace_candidate", "crop_pool",
     "feed_input_keys", "asset_fingerprints", "model_assets", "retry_backoff_s",
 }
 

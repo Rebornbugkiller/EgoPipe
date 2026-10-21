@@ -289,3 +289,75 @@ def test_commit_hash_does_not_block_heartbeats_and_refences(controller, clock, t
     worker.join(5)
     assert not worker.is_alive()
     assert isinstance(outcome[0], FencedLease)
+
+
+def prepared_entry(source_id='source-a', suffix='a'):
+    sid = 'clip-' + suffix * 32
+    return {'session_id': sid, 'cost': 10, 'payload': {
+        'schema': 'long-video.prepared-clip.v1', 'source': {'session_id': source_id},
+        'clip': {'clip_id': sid, 'source_id': source_id}}}
+
+
+def test_pending_producer_keeps_empty_batch_open_and_failed_source_finishes(controller):
+    controller.configure_sources({'source-a': 'fast', 'source-b': 'slow'})
+    assert not controller.status()['done']
+    controller.fail_source('source-a', 'fast', 'decode failed')
+    assert not controller.status()['done']
+    controller.fail_source('source-b', 'slow', 'decode failed')
+    assert controller.status()['done']
+    assert controller.status()['source_counts']['failed'] == 2
+
+
+def test_source_publication_atomic_idempotent_and_fenced_by_owner(controller):
+    controller.configure_sources({'source-a': 'fast'})
+    entries = [prepared_entry()]
+    with pytest.raises(ClusterError, match='节点'):
+        controller.publish_source_clips('source-a', 'slow', entries)
+    assert controller.status()['total'] == 0
+    controller.publish_source_clips('source-a', 'fast', entries)
+    lease = controller.start(controller.claim('slow'))
+    repeated = controller.publish_source_clips('source-a', 'fast', entries)
+    assert repeated['clips'][lease.session_id]['epoch'] == lease.epoch
+    assert repeated['clips'][lease.session_id]['status'] == 'running'
+    with pytest.raises(ClusterError):
+        controller.publish_source_clips('source-a', 'fast', [prepared_entry(suffix='b')])
+    controller.fail(lease, 'stopped')
+    assert controller.status()['done']
+
+
+def test_source_batch_rejects_changes_and_duplicate_clips(controller):
+    controller.configure_sources({'source-a': 'fast'})
+    with pytest.raises(ClusterError):
+        controller.configure_sources({'source-b': 'slow'})
+    with pytest.raises(ValueError):
+        controller.publish_source_clips('source-a', 'fast', [prepared_entry(), prepared_entry()])
+    assert controller.status()['total'] == 0
+    assert not controller.status()['done']
+
+
+def test_published_batch_survives_restore_and_expired_running_clip_is_quarantined(tmp_path, clock):
+    db, mirror = tmp_path/'db', tmp_path/'mirror'
+    with ClusterController(db,mirror,[tmp_path/'out'],clock=clock) as c:
+        c.register(NodeSpec('fast'))
+        c.configure_sources({'source-a':'fast'})
+        with pytest.raises(ClusterError):
+            c.enqueue('unexpected',{})
+        c.publish_source_clips('source-a','fast',[prepared_entry()])
+        lease=c.start(c.claim('fast'))
+    clock.advance(40)
+    with ClusterController(tmp_path/'restore-db',mirror,[tmp_path/'out'],clock=clock) as c:
+        assert c.status()['counts']['quarantined']==1
+        assert not c.status()['done']
+        assert c.source_status('source-a')['clips'][lease.session_id]['epoch']==lease.epoch
+        assert c.claim('fast') is None
+
+
+def test_long_video_node_uses_explicit_128_cpu_8_clip_budget_without_changing_legacy_limits():
+    with pytest.raises(ValueError):
+        NodeSpec('legacy',cpu_budget=128,active_limit=8)
+    spec=NodeSpec('video',workload='long_video',cpu_budget=128,active_limit=8)
+    assert NodeSpec.from_dict(spec.to_dict())==spec
+    with pytest.raises(ValueError):
+        NodeSpec('video',workload='long_video',cpu_budget=129,active_limit=8)
+    with pytest.raises(ValueError):
+        NodeSpec('video',workload='long_video',cpu_budget=128,active_limit=9)

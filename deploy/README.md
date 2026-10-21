@@ -2,7 +2,7 @@
 
 release 是一份发布后不再修改的源码目录。每次启动都指定它的绝对路径，方便确认实际运行了哪一版，也避免修改共享目录时影响正在运行的任务。
 
-本页描述部署方法。机器地址、现场目录和已核对的版本记录放在本地 `CLAUDE.md`；模型接入见 [models.md](../docs/models.md)，资源配置见 [streaming-execution.md](../docs/streaming-execution.md)。
+本页描述部署方法。正式数据入口见[数据约定](../docs/source-catalog.md)，机器地址、模型路径和运行版本以现场配置与当次核验为准；模型接入见 [models.md](../docs/models.md)，资源配置见 [streaming-execution.md](../docs/streaming-execution.md)。
 
 ## 目录职责
 
@@ -71,4 +71,9 @@ CUDA_VISIBLE_DEVICES=0,1 bash /absolute/path/to/deploy/run_release.sh /absolute/
 
 源码摘要一致、CPU 测试通过和 `doctor` 通过，分别只能说明对应检查完成。模型加载、GPU 扩展、真实产物和吞吐仍需在允许的资源上验证。共享存储的锁与原子写入行为也要结合当前挂载和跨节点场景核验。
 
-历史 H20、A100 试跑记录保留原机器、输入、版本和日期；它们不能作为当前集群性能、依赖兼容性或全量处理时长的保证。基准脚本、结果摘要和原始账本先按依赖关系归档，不能只看目录名就当缓存删除。
+历史机器或试跑数据不作为当前集群性能、依赖兼容性或整批处理时长的保证。本次精简只涉及本地项目；远端已有任务、版本、模型资产及依赖继续保留。
+
+## 独立 Caption 服务
+
+英文动作 caption 使用独立模型环境和新运行目录，入口见 [Caption 部署与验收](../docs/caption.md)。
+`scripts/caption_server.py` 默认只读预检，显式 `--execute` 才启动自己的监督器。最多选择同一节点四张空闲 A800 80GB；不升级共享驱动、不停止已有 GPU 进程、不修改现有 release。Cosmos 只加载 Reasoner，Qwen 对照顺序运行。现场真实权重加载、短视频推理及人工质量验收仍需分别完成。

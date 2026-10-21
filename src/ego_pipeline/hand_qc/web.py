@@ -6,7 +6,7 @@ import re
 import secrets
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import av
 
@@ -14,16 +14,46 @@ from ..contracts import file_digest
 from .evaluation import history, save_review
 from .metrics import LABELS
 from .review_policy import POLICY_VERSION
-from .service import exact_frame, frame_window, json_text
+from .service import capabilities, exact_frame, frame_window, json_text
 from .workbench import BusyError, Workbench
 
 UI = Path(__file__).with_name("ui.html")
+STATIC = UI.with_name("static")
+
+
+def geometry_query(query):
+    """几何接口仅接受批次内来源和固定筛选项，绝不接受文件路径。"""
+    variant = query.get("variant", ["exported"])[0]
+    if variant == "current":
+        variant = "exported"
+    population = query.get("population", ["observed"])[0]
+    if variant not in ("exported", "raw") or population not in ("observed", "all"):
+        raise ValueError("几何版本或统计人群无效")
+    result = {"source_id": query.get("id", [None])[0], "variant": variant, "population": population}
+    for name in ("min_value", "max_value"):
+        if name in query:
+            import math
+
+            result[name] = float(query[name][0])
+            if not math.isfinite(result[name]):
+                raise ValueError("距离筛选范围必须为有限数值")
+    if result.get("min_value", float("-inf")) > result.get("max_value", float("inf")):
+        raise ValueError("距离筛选下限不能大于上限")
+    if "group_id" in query:
+        result["group_id"] = query["group_id"][0]
+    return result
 
 
 def make_handler(root):
     workbench = Workbench(root)
     token = secrets.token_urlsafe(32)
     verified = set()
+    static_root = STATIC.resolve()
+    static_assets = {
+        path.relative_to(STATIC).as_posix(): path.resolve()
+        for path in STATIC.rglob("*") if path.is_file() and path.resolve().is_relative_to(static_root)
+        and (path.suffix in {".js", ".css", ".json", ".txt", ".md"} or path.name in {"LICENSE", "VERSION"})
+    }
 
     def source(sid, reports, run_id):
         if sid not in reports:
@@ -78,6 +108,15 @@ def make_handler(root):
                 url = urlsplit(self.path[len("/hand-qc"):])
                 query = parse_qs(url.query)
                 sid = query.get("id", [""])[0]
+                if url.path.startswith("/static/"):
+                    asset = static_assets.get(unquote(url.path[len("/static/"):]))
+                    if asset is None:
+                        self.send(404, {"error": "没有这个静态资源"})
+                        return
+                    mime = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                            ".json": "application/json; charset=utf-8"}.get(asset.suffix, "text/plain; charset=utf-8")
+                    self.send(200, asset.read_bytes(), mime)
+                    return
                 if url.path in ("/", "/review"):
                     page = UI if url.path == "/review" else UI.with_name("workbench.html")
                     content = page.read_text()
@@ -99,13 +138,43 @@ def make_handler(root):
                 snapshot, reports = workbench.snapshot(query.get("run", [None])[0])
                 run_id = snapshot.name
                 if url.path == "/api/batch":
+                    summary = json.loads((snapshot / "summary.json").read_text())
                     self.send(200, {"run_id": run_id, "token": token, "labels": LABELS,
+                                    "schema_version": summary["schema_version"],
                                     "review_policy_version": POLICY_VERSION,
-                                    "summary": json.loads((snapshot / "summary.json").read_text()),
+                                    "summary": summary,
                                     "sources": [{"id": r["source_id"], "status": r["status"],
-                                                 "events": len(r["events"])} for r in reports.values()]})
+                                                 "events": len(r["events"]), "capabilities": capabilities(r)}
+                                                for r in reports.values()]})
                 elif url.path == "/api/source":
                     self.send(200, reports[sid])
+                elif url.path in ("/api/statistics", "/api/distance-samples", "/api/export-geometry"):
+                    from .geometry_view import geometry_csv, geometry_samples, geometry_statistics
+
+                    options = geometry_query(query)
+                    if options["source_id"] is not None and options["source_id"] not in reports:
+                        raise ValueError("未知视频")
+                    context = {"run_id": run_id, "filters": options,
+                               "schema_version": json.loads((snapshot / "provenance.json").read_text())["schema_version"]}
+                    if url.path == "/api/statistics":
+                        self.send(200, {**geometry_statistics(snapshot, reports, **options), **context})
+                    elif url.path == "/api/distance-samples":
+                        self.send(200, {**geometry_samples(
+                            snapshot, reports, **options, metric=query.get("metric", [None])[0],
+                            offset=int(query.get("offset", ["0"])[0]), limit=int(query.get("limit", ["100"])[0])),
+                                       **context})
+                    else:
+                        output_format = query.get("format", ["json"])[0]
+                        if output_format == "csv":
+                            content = geometry_csv(snapshot, reports, **options,
+                                                   metric=query.get("metric", [None])[0])
+                            self.send(200, content, "text/csv; charset=utf-8", {
+                                "Content-Disposition": f'attachment; filename="geometry-{run_id}.csv"'})
+                        elif output_format == "json":
+                            self.send(200, {**geometry_statistics(snapshot, reports, **options), **context}, headers={
+                                "Content-Disposition": f'attachment; filename="geometry-{run_id}.json"'})
+                        else:
+                            raise ValueError("下载格式必须为 json 或 csv")
                 elif url.path == "/api/frames":
                     if sid not in reports:
                         raise ValueError("未知视频")

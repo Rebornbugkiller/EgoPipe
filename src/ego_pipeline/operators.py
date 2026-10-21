@@ -71,12 +71,14 @@ def concatenate_hands(paths: list[str]) -> HandTrack:
     ).validate()
 
 
-def _filter_hands(track: HandTrack, parameters: dict[str, Any] | None) -> tuple[HandTrack, dict[str, Any]]:
+def _filter_hands(
+    track: HandTrack, parameters: dict[str, Any] | None, calibration: dict[str, Any] | None = None,
+) -> tuple[HandTrack, dict[str, Any]]:
     from .hand_temporal import filter_hand_track, validate_temporal_config
 
     parameters = validate_temporal_config(parameters)
     started, cpu_started = time.perf_counter(), time.process_time()
-    filtered = filter_hand_track(track, parameters).validate()
+    filtered = filter_hand_track(track, parameters, calibration=calibration).validate()
     timing = {
         "filter_wall_seconds": time.perf_counter() - started,
         "filter_cpu_seconds": time.process_time() - cpu_started,
@@ -106,6 +108,7 @@ def smooth_hands(
     output_dir: str | Path,
     config: dict[str, Any] | None = None,
     camera_path: str | Path | None = None,
+    calibration_path: str | Path | None = None,
 ) -> Path:
     """仅处理已有预测；独占新目录，最后才写成功标记，不覆盖原标签。"""
     from .config import source_version
@@ -124,7 +127,12 @@ def smooth_hands(
         camera = load_camera_track(camera_path).validate()
         if not np.array_equal(camera.timestamps_s, hands.timestamps_s):
             raise ValueError("相机和手部完整时间轴不一致")
-    filtered, metadata = _filter_hands(hands, config)
+    calibration = None
+    if calibration_path is not None:
+        calibration_path = Path(calibration_path).resolve()
+        input_hashes["calibration"] = file_digest(calibration_path)
+        calibration = _read(str(calibration_path))
+    filtered, metadata = _filter_hands(hands, config, calibration)
     output.mkdir(parents=True, exist_ok=False)
     partial = output / ".partial"
     try:
@@ -133,6 +141,8 @@ def smooth_hands(
         save_hand_track(partial / "hands.npz", filtered)
         if file_digest(partial / "hands_raw.npz") != input_hashes["hands"]:
             raise ValueError("处理期间手部输入发生变化")
+        if calibration_path is not None and file_digest(calibration_path) != input_hashes["calibration"]:
+            raise ValueError("处理期间内参输入发生变化")
         if camera is not None:
             if file_digest(camera_path) != input_hashes["camera"]:
                 raise ValueError("处理期间相机输入发生变化")
@@ -145,6 +155,7 @@ def smooth_hands(
             "code_version": source_version(),
             "source_hands": str(hands_path),
             "source_camera": str(camera_path) if camera_path is not None else None,
+            "source_calibration": str(calibration_path) if calibration_path is not None else None,
             "input_sha256": input_hashes,
             "output_sha256": {p.name: file_digest(p) for p in sorted(partial.iterdir())},
             "wall_seconds": time.perf_counter() - started,
@@ -414,7 +425,9 @@ class OperatorRunner:
             raw = concatenate_hands(task.inputs["hand_paths"])
             if not np.array_equal(raw.timestamps_s, self._index(task)["timestamps_s"]):
                 raise ValueError("时序输入没有覆盖原始完整时间轴")
-            filtered, metrics = _filter_hands(raw, cfg.get("parameters"))
+            calibration_path = task.inputs.get("calibration_path")
+            calibration = _read(calibration_path) if calibration_path else None
+            filtered, metrics = _filter_hands(raw, cfg.get("parameters"), calibration)
             save_hand_track(output / "hands_raw.npz", raw)
             save_hand_track(output / "hands.npz", filtered)
             write_json(
@@ -423,7 +436,8 @@ class OperatorRunner:
                     **metrics,
                     "code_version": task.code_version,
                     "upstream": task.upstream,
-                    "input_sha256": {p: file_digest(p) for p in task.inputs["hand_paths"]},
+                    "input_sha256": {p: file_digest(p) for p in [*task.inputs["hand_paths"],
+                        *([calibration_path] if calibration_path else [])]},
                     "output_sha256": {
                         name: file_digest(output / name) for name in ("hands_raw.npz", "hands.npz")
                     },

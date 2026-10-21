@@ -506,18 +506,19 @@ class ResidentServicePool:
                 total, free = self._memory()
                 budget = total * (1 - self.reserve)
                 peak = max(peak, self.known_peaks.get(key, 0))
-                if peak > budget:
-                    raise ValueError(f"单模型估计峰值 {peak:.2f} GiB 超过保留余量后的 {budget:.2f} GiB")
-                footprints = {k: ((self.estimates[k], "active_peak") if self.active.get(k)
+                limit = int(cfg.get("max_concurrent_requests", 1))
+                reserved_peak = peak * limit
+                if reserved_peak > budget:
+                    raise ValueError(f"并发 {limit} × 单任务估计峰值 {peak:.2f} GiB 超过保留余量后的 {budget:.2f} GiB")
+                footprints = {k: ((self.estimates[k] * self.active[k], "active_peak") if self.active.get(k)
                                     else self._idle_footprint(k)) for k in self.services if k != key}
                 resident_other = sum(value[0] for value in footprints.values())
                 target = self.services.get(key)
                 target_idle = self._idle_footprint(key) if target else (0.0, "not_loaded")
                 retained = target_idle[0] if target_idle[1] == "measured_reserved" else 0.0
-                fits = (resident_other + peak <= budget
+                fits = (resident_other + reserved_peak <= budget
                         and len(self.services) + (key not in self.services) <= self.max_services
-                        and (self.active.get(key, 0) > 0 or free + retained >= peak + total * self.reserve))
-                limit = int(cfg.get("max_concurrent_requests", 1))
+                        and (self.active.get(key, 0) > 0 or free + retained >= reserved_peak + total * self.reserve))
                 if fits and self.active.get(key, 0) < limit:
                     break
                 candidates = [k for k in self.services if k != key and not self.active.get(k)]

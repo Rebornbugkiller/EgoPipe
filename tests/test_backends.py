@@ -129,11 +129,11 @@ def test_geocalib_shared_intrinsics_real_interface(tmp_path, monkeypatch):
         "dependency",
         lambda name: fake_torch() if name == "torch" else SimpleNamespace(GeoCalib=Model),
     )
-    monkeypatch.setattr(
-        geocalib,
-        "iter_video_frames",
-        lambda req, selected: ((index, np.zeros((100, 100, 3), np.uint8)) for index in sorted(selected)),
-    )
+    def frames(req, selected, *, decoder_flush_on_close):
+        assert decoder_flush_on_close is True
+        return ((index, np.zeros((100, 100, 3), np.uint8)) for index in sorted(selected))
+
+    monkeypatch.setattr(geocalib, "iter_video_frames", frames)
     backend = geocalib.GeoCalibBackend({"weights": str(weights), "sample_frames": 2})
     req = {**request(tmp_path), "calibration": None}
     backend.run(req)
@@ -236,6 +236,44 @@ def test_wilor_calibrated_translation_and_left_rotation(right):
     assert np.isclose(np.linalg.det(wrist), 1)
     assert residual < 1e-8
     assert not np.array_equal(predicted[0], translation)  # 腕是 joint 0，不是 MANO 平移。
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_wilor_shared_translation_equations_preserve_legacy_bits(right):
+    """锁住抽公共方程前的运算顺序，左右手和非对称内参都逐位相同。"""
+    rng = np.random.default_rng(731)
+    calib = {**camera(), "fx": 573.1, "fy": 611.3, "cx": 45.7, "cy": 53.2}
+    for _ in range(12):
+        joints = hand_points() + rng.normal(0, 0.001, (21, 3))
+        rotation = quaternion_xyzw_to_matrix(rng.normal(size=(1, 4)))[0]
+        center, size = rng.uniform(20, 80, 2), float(rng.uniform(40, 100))
+        mirrored = joints.copy()
+        if not right:
+            mirrored[:, 0] *= -1
+        truth = mirrored + [0.02, -0.03, 0.8]
+        pixels = truth[:, :2] / truth[:, 2:3] * [calib["fx"], calib["fy"]] + [calib["cx"], calib["cy"]]
+        crop = (pixels - center) / size + rng.normal(0, 0.001, (21, 2))
+        if not right:
+            crop[:, 0] *= -1
+        legacy_joints, legacy_crop, legacy_rotation = joints.copy(), crop.copy(), rotation.copy()
+        if not right:
+            reflection = np.diag([-1.0, 1.0, 1.0])
+            legacy_joints = legacy_joints @ reflection
+            legacy_crop[:, 0] *= -1
+            legacy_rotation = reflection @ legacy_rotation @ reflection
+        legacy_pixels = legacy_crop * size + np.asarray(center)
+        normalized = (legacy_pixels - [calib["cx"], calib["cy"]]) / [calib["fx"], calib["fy"]]
+        system = np.zeros((42, 3))
+        system[0::2, 0], system[1::2, 1] = 1, 1
+        system[0::2, 2], system[1::2, 2] = -normalized[:, 0], -normalized[:, 1]
+        target = (normalized * legacy_joints[:, 2:3] - legacy_joints[:, :2]).reshape(-1)
+        translation = np.linalg.lstsq(system, target, rcond=None)[0]
+        points = legacy_joints + translation
+        projected = points[:, :2] / points[:, 2:3] * [calib["fx"], calib["fy"]] + [calib["cx"], calib["cy"]]
+        residual = float(np.sqrt(np.mean(np.sum((projected - legacy_pixels) ** 2, axis=1))))
+        actual = camera_space_hand(joints, crop, rotation, center, size, right, calib)
+        for output, expected in zip(actual, (points, legacy_rotation, translation, residual)):
+            np.testing.assert_array_equal(output, expected)
 
 
 @pytest.mark.parametrize("crop_workers", [0, 2])

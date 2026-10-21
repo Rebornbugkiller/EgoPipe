@@ -407,6 +407,8 @@
                   id="calibrationPath"
                   placeholder="/data/recording/calibration.json（可选）"
               /></label>
+              <label class="field">相机轨迹路径<input id="cameraPath" placeholder="/data/recording/camera.npz（可选，用于世界轨迹）" /></label>
+              <label class="field">原始手部对照路径<input id="rawHandsPath" placeholder="/data/recording/hands_raw.npz（可选，与待检版本分开统计）" /></label>
               <label class="field"
                 >数据分组<select id="split">
                   <option value="unassigned">未分组</option>
@@ -424,7 +426,7 @@
               /></label>
               <p class="hint">
                 每行包含 id、video_path、hands_path；可附带
-                calibration_path、recording_id、split
+                calibration_path、camera_path、raw_hands_path、recording_id、split
                 和虚拟片段信息。相对路径按清单所在目录解析。
               </p>
             </div>
@@ -897,6 +899,8 @@
               };
               if ($("calibrationPath").value.trim())
                 source.calibration_path = $("calibrationPath").value.trim();
+              if ($("cameraPath").value.trim()) source.camera_path = $("cameraPath").value.trim();
+              if ($("rawHandsPath").value.trim()) source.raw_hands_path = $("rawHandsPath").value.trim();
               if ($("recordingId").value.trim())
                 source.recording_id = $("recordingId").value.trim();
               body.sources = [source];

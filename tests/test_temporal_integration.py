@@ -72,7 +72,8 @@ def test_temporal_pipeline_full_session_export_cache_and_parameter_invalidation(
     assert len(temporal_records) == 1
     task = temporal_records[0]["task"]
     assert len(task["inputs"]["hand_paths"]) == 3
-    assert set(task["upstream"]) == {"index", "hands_0", "hands_11", "hands_22"}
+    assert set(task["upstream"]) == {"index", "calibration", "hands_0", "hands_11", "hands_22"}
+    assert task["inputs"]["calibration_path"]
     assert task["resources"]["gpus"] == 0
     second = run_pipeline(read_sessions(manifest), config, root, progress=lambda _: None)
     assert second["cached_tasks"] == second["task_count"]
@@ -192,3 +193,93 @@ def test_smooth_cli_rejects_non_object_config(tmp_path):
         == 1
     )
     assert not output.exists()
+
+
+def _add_crop_observations(path, calibration_path):
+    track = load_hand_track(path)
+    camera = json.loads(Path(calibration_path).read_text())["camera"]
+    pixels = (track.joints_camera[..., :2] / track.joints_camera[..., 2:3]
+              * [camera["fx"], camera["fy"]] + [camera["cx"], camera["cy"]])
+    center, size = np.array([camera["cx"], camera["cy"]]), 160.0
+    crop = (pixels - center) / size
+    crop[:, 0, :, 0] *= -1
+    n = len(track.timestamps_s)
+    track.extras.update(raw_keypoints_2d_crop=crop,
+                        crop_center=np.tile(center, (n, 2, 1)),
+                        crop_size=np.full((n, 2), size))
+    save_hand_track(path, track)
+
+
+@pytest.mark.parametrize("scheduler,long_video", [("barrier", False), ("streaming", False), ("streaming", True)])
+def test_joint_pipeline_receives_calibration_through_every_scheduler(tmp_path, scheduler, long_video):
+    manifest, path = noisy_demo(tmp_path)
+    _add_crop_observations(path, manifest.parent / "calibration.json")
+    config = load_config()
+    config.update(scheduler=scheduler, max_retries=0, hand_chunk_frames=11)
+    config["long_video"].update(enabled=long_video, target_s=10)
+    config["stages"]["hand_temporal"].update(enabled=True, parameters={"method": "joint_solve"})
+    root = tmp_path / "run"
+    result = run_pipeline(read_sessions(manifest), config, root, progress=lambda _: None)
+    assert result["succeeded"] == 1 and result["failed"] == 0
+    records = [row for row in TaskStore(root).records() if row["task"]["stage"] == "hand_temporal"]
+    assert len(records) == 1
+    temporal = records[0]
+    assert "calibration_path" in temporal["task"]["inputs"]
+    assert "calibration" in temporal["task"]["upstream"]
+    provenance = json.loads(Path(artifact(temporal, "provenance")).read_text())
+    calibration = temporal["task"]["inputs"]["calibration_path"]
+    assert provenance["input_sha256"][calibration] == file_digest(calibration)
+
+
+def test_smooth_joint_cli_accepts_and_fingerprints_calibration(tmp_path):
+    manifest, path = noisy_demo(tmp_path)
+    calibration = manifest.parent / "calibration.json"
+    _add_crop_observations(path, calibration)
+    output = tmp_path / "joint"
+    config = tmp_path / "joint.json"
+    config.write_text(json.dumps({"method": "joint_solve"}))
+    argv = ["smooth-hands", "--hands", str(path), "--output", str(output), "--config", str(config)]
+    assert main([*argv, "--calibration", str(calibration)]) == 0
+    provenance = json.loads((output / "provenance.json").read_text())
+    assert provenance["input_sha256"]["calibration"] == file_digest(calibration)
+    assert provenance["source_calibration"] == str(calibration.resolve())
+    assert file_digest(output / "hands_raw.npz") == file_digest(path)
+
+
+def test_production_temporal_templates_are_explicit_cpu_candidates():
+    root = Path(__file__).resolve().parents[1]
+    config = json.loads((root / "configs/production-2gpu.json.template").read_text())
+    temporal = config["stages"]["hand_temporal"]
+    assert temporal["enabled"] and temporal["backend"] == "temporal"
+    assert temporal["resources"]["gpus"] == 0
+    assert temporal["parameters"]["method"] == "local_poly"
+    assert temporal["parameters"]["translation_space"] == "ray"
+    assert temporal["parameters"]["window_s"] == 0.12
+    assert temporal["parameters"]["depth_window_s"] == 0.3
+    hands = config["stages"]["hands"]
+    assert "ambiguous_detection" not in hands
+    bridge_path = hands["argv"][hands["argv"].index("--config") + 1]
+    assert bridge_path == "/REPLACE_WITH_PRIVATE_CONFIG_DIRECTORY/independent-wilor-temporal.json"
+    assert hands["model_assets"]["bridge_config"] == bridge_path
+    bridge = json.loads((root / "configs/independent-wilor-temporal.json.template").read_text())
+    assert bridge["ambiguous_detection"] == "highest_confidence"
+    from ego_pipeline.hand_temporal import validate_temporal_config
+    for name in ("hand-temporal-ray.json", "hand-temporal-joint.json"):
+        validate_temporal_config(json.loads((root / "configs" / name).read_text()))
+
+
+@pytest.mark.parametrize("key_version", [1, 2])
+def test_calibration_dependency_invalidates_temporal_task_key(key_version):
+    from ego_pipeline.streaming import make_task
+
+    config = load_config()
+    config["task_key_version"] = key_version
+    current = {"session": {"session_id": "s"}, "fingerprints": {"video_path": "a" * 64},
+               "index_path": "/run/index.json", "index": {"frame_count": 30},
+               "calibration_path": "/run/calibration.json", "hand_paths": ["/run/hands.npz"],
+               "upstream": {"index": "b" * 64, "calibration": "c" * 64, "hands_0": "d" * 64}}
+    first = make_task("s", "hand_temporal", current, config, "test")
+    current["upstream"]["calibration"] = "e" * 64
+    second = make_task("s", "hand_temporal", current, config, "test")
+    assert first.inputs["calibration_path"] == current["calibration_path"]
+    assert first.key != second.key

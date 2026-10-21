@@ -29,6 +29,7 @@ class ClusterSessionSource:
         self.completing = set()
         self.last_status_at = 0.0
         self.last_status = None
+        self.next_claim_at = 0.0
         self.owner = {"pid": os.getpid(), "start_ticks": None}
         proc = Path(f"/proc/{os.getpid()}/stat")
         if proc.exists():
@@ -62,16 +63,20 @@ class ClusterSessionSource:
 
     def _prefetch(self):
         self.check()
+        if time.monotonic() < self.next_claim_at:
+            return
         while len(self.prefetched) < self.node.prefetch_limit:
             lease = self.client.claim(self.node.node_id)
             if lease is None:
+                # 空队列不随本地调度循环反复请求；续租线程不受该间隔影响。
+                self.next_claim_at = time.monotonic() + .25
                 break
             with self.lock:
                 self.leases[lease.session_id] = lease
                 self.prefetched.append(lease.session_id)
                 self.claimed += 1
 
-    def take(self, capacity: int):
+    def take_payloads(self, capacity: int):
         self.check()
         result = []
         while len(result) < capacity:
@@ -82,12 +87,17 @@ class ClusterSessionSource:
                 sid = self.prefetched.popleft()
                 lease = self.client.start(self.leases[sid], owner=self.owner if self.owner["start_ticks"] is not None else None)
                 self.leases[sid] = lease
-            payload = lease.payload.get("session", lease.payload)
-            session = Session(**payload)
+            result.append((sid, lease.payload))
+        self._prefetch()
+        return result
+
+    def take(self, capacity: int):
+        result = []
+        for sid, payload in self.take_payloads(capacity):
+            session = Session(**payload.get("session", payload))
             if session.session_id != sid:
                 raise ValueError("全局会话身份与输入身份不一致")
             result.append(session)
-        self._prefetch()
         return result
 
     def done(self):

@@ -14,6 +14,7 @@ from typing import Any
 
 from .attempt_budget import exhausted_result, new_attempt_budget, remaining_attempts
 from .contracts import Task
+from .scheduling_limits import in_flight_room, split_in_flight
 from .store import TaskStore
 
 
@@ -23,7 +24,7 @@ class _SlotRunner:
 
         config = deepcopy(config)
         policy = config.setdefault("resident_policy", {})
-        policy["runtime_dir"] = str(Path(root) / "runtime" / slot_id)
+        policy["runtime_dir"] = str(Path(root) / "runtime" / str(config.get("cluster", {}).get("node_id") or "") / slot_id)
         self.runner = OperatorRunner(root, config)
 
     def run(self, task: dict[str, Any], submitted_at: float,
@@ -45,25 +46,6 @@ class _SlotRunner:
 
     def preload(self, stages: list[str]) -> dict[str, Any]:
         return self.runner.preload(stages)
-
-    def micro(self, requests, phase_root, deadline_unix_s):
-        import sys
-        sys.path.insert(0, self.runner.config["cluster"]["tools_dir"])
-        from benchmark_feed_micro import run_micro
-
-        from .contracts import digest
-        cfg = self.runner.config["stages"]["hands"]
-        pool = self.runner._resident()
-        key = "hands-" + digest(cfg)[:16]
-        pool.preload(key, cfg, cfg["resources"].get("gpu_memory_gb", 0))
-        backend = pool.services[key]
-        deadline = time.monotonic() + max(0, deadline_unix_s - time.time())
-        return run_micro(requests, cfg, Path(phase_root), deadline, backend=backend)
-
-    def rebind(self, root: str) -> None:
-        self.runner.store = TaskStore(root)
-        self.runner.index_cache.clear()
-        self.runner.local_paths.clear()
 
     def close(self) -> None:
         self.runner.close()
@@ -93,6 +75,7 @@ class StreamingExecutor:
         self.store = TaskStore(root)
         self.pending: dict[Any, tuple[Task, _Slot, int, float, int]] = {}
         self.ready_at: dict[str, float] = {}
+        self.ready_tasks: dict[str, Task] = {}
         self.attempt_budgets: dict[str, dict[str, Any]] = {}
         self.slots = [
             _Slot(f"{kind}-{i}", kind)
@@ -142,24 +125,42 @@ class StreamingExecutor:
 
     @property
     def used_cpus(self) -> float:
-        return sum(task.resources.cpus for task, *_ in self.pending.values())
+        shared = self.config.get("geometry", {}).get("shared_crop_cpus", 0)
+        counts = {}
+        for task, slot, *_ in self.pending.values():
+            if task.stage == "hands" and slot.kind == "geometry":
+                counts[slot.name] = counts.get(slot.name, 0) + 1
+        return (sum(task.resources.cpus for task, *_ in self.pending.values())
+                - shared * sum(max(0, count - 1) for count in counts.values()))
+
+    def _cpu_fits(self, slot: _Slot, task: Task) -> bool:
+        shared = self.config.get("geometry", {}).get("shared_crop_cpus", 0)
+        increment = task.resources.cpus
+        if task.stage == "hands" and slot.kind == "geometry" and set(slot.active.values()) == {"hands"}:
+            increment -= shared
+        return self.used_cpus + increment <= self.options["cpu_budget"] - self.options["fingerprint_slots"]
 
     def capacity(self, task: Task | None = None) -> int:
         if self.closed:
             return 0
-        available = self.options["in_flight"] - len(self.pending)
+        tasks = [entry[0] for entry in self.pending.values()]
         if task is None:
-            return min(available, sum(self._room(slot, None) for slot in self.slots))
+            if split_in_flight(self.options):
+                return sum(min(in_flight_room(self.options, tasks, kind),
+                               sum(self._room(s, None) for s in self.slots if s.kind == kind))
+                           for kind in ("cpu", "geometry"))
+            return min(in_flight_room(self.options, tasks, "cpu"),
+                       sum(self._room(slot, None) for slot in self.slots))
         if task.resources.gpus > 1:
             raise ValueError("单个几何任务最多使用一张 GPU")
         if task.resources.cpus > self.options["cpu_budget"] - self.options["fingerprint_slots"]:
             raise ValueError("任务 CPU 需求超过扣除指纹线程后的预算")
         kind = self.kind(task)
+        available = in_flight_room(self.options, tasks, kind)
         if kind == "geometry" and self.ray is not None and self.local_gpus != self.options["geometry_slots"]:
-            raise ValueError("本机 Ray GPU 数必须等于 geometry_slots；请为几何创建仅含 GPU0–6 的专用实例")
-        if self.used_cpus + task.resources.cpus > self.options["cpu_budget"] - self.options["fingerprint_slots"]:
-            return 0
-        return max(0, min(available, sum(self._room(s, task) for s in self._stage_slots(task.stage, kind))))
+            raise ValueError("本机 Ray GPU 数必须等于 geometry_slots；geometry_slots 表示物理卡槽数")
+        return max(0, min(available, sum(self._room(s, task) for s in self._stage_slots(task.stage, kind)
+                                         if self._cpu_fits(s, task))))
 
     def _stage_slots(self, stage: str, kind: str) -> list[_Slot]:
         """限制轻阶段在哪些共享槽加载；这些槽仍可执行其他几何任务。"""
@@ -170,6 +171,8 @@ class StreamingExecutor:
         return slots
 
     def _room(self, slot: _Slot, task: Task | None) -> int:
+        if task is not None and task.stage == "hands" and slot.name in self._draining_slots():
+            return 0
         if not slot.active:
             return 1
         cooperative = self.config.get("resident_policy", {}).get("cooperative_feed", False)
@@ -177,6 +180,25 @@ class StreamingExecutor:
                 and (task is None or task.stage == "hands")):
             return max(0, 2 - len(slot.active))
         return 0
+
+    def _draining_slots(self) -> set[str]:
+        """独占阶段等待时暂缓向至多两个槽补手任务，保证它们能排到空槽。"""
+        if not self.config.get("resident_policy", {}).get("cooperative_feed", False):
+            return set()
+        reserved = set()
+        waiting = sorted((task for task in self.ready_tasks.values()
+                          if task.resources.gpus and task.stage != "hands"),
+                         key=lambda task: self.ready_at[task.key])
+        for task in waiting:
+            candidates = [slot for slot in self._stage_slots(task.stage, "geometry")
+                          if slot.name not in reserved and
+                          (not slot.active or set(slot.active.values()) == {"hands"})]
+            if candidates:
+                slot = min(candidates, key=lambda s: (len(s.active), task.stage not in s.stages, s.name))
+                reserved.add(slot.name)
+            if len(reserved) >= 2:
+                break
+        return reserved
 
     def preload(self, stages: list[str] | None = None) -> list[Any]:
         """异步启动所有几何工作槽；调用者在统一预热预算内等待完成。"""
@@ -195,31 +217,12 @@ class StreamingExecutor:
                 refs.append(slot.pool.submit(slot.worker.preload, requested))
         return refs
 
-    def rebind(self, root: str) -> None:
-        if self.pending:
-            raise RuntimeError("尚有任务执行，不能切换子测输出目录")
-        self.root, self.store = root, TaskStore(root)
-        self.events = Path(root) / "runtime" / str(self.config.get("cluster", {}).get("node_id") or "") / "executor-events.jsonl"
-        self.events.parent.mkdir(parents=True, exist_ok=True)
-        refs = []
-        for slot in self.slots:
-            if slot.worker is None:
-                continue
-            if self.ray is not None:
-                refs.append(slot.worker.rebind.remote(root))
-            else:
-                slot.worker.rebind(root)
-        if refs:
-            self.ray.get(refs)
-        self.ready_at.clear()
-        self.attempt_budgets.clear()
-
     def _start_worker(self, slot: _Slot) -> None:
         if slot.worker is not None:
             return
         if self.ray is not None:
             # CPU 由本执行器按运行任务计数，而不是每个空闲常驻 Actor 预留。
-            # GPU 则由唯一的七个 Actor 终生独占，避免多阶段常驻池死锁。
+            # 每个物理卡槽由一个 Actor 独占；双请求共享该 Actor 的 GPU。
             slot.worker = self.actor_type.options(
                 num_cpus=0, num_gpus=1 if slot.kind == "geometry" else 0,
                 max_restarts=0, max_task_retries=0,
@@ -271,11 +274,12 @@ class StreamingExecutor:
         if not self.capacity(task):
             raise RuntimeError("执行槽已满；请先消费 wait_one 完成事件")
         eligible = self._stage_slots(task.stage, self.kind(task))
-        slots = [s for s in eligible if self._room(s, task)]
+        slots = [s for s in eligible if self._room(s, task) and self._cpu_fits(s, task)]
         slot = min(slots, key=lambda s: (len(s.active), task.stage not in s.stages, len(s.stages), s.name))
         submitted = time.time()
         self.attempt_budgets[task.key] = new_attempt_budget(self.store, task, self.config["max_retries"] + 1)
         ready_at = self.ready_at.pop(task.key, submitted)
+        self.ready_tasks.pop(task.key, None)
         self._dispatch(task, slot, 0, submitted)
         self._event("submitted", task_key=task.key, session_id=task.session_id, stage=task.stage,
                     slot=slot.name, in_flight=len(self.pending), cpu_reserved=self.used_cpus,
@@ -284,7 +288,16 @@ class StreamingExecutor:
         return task.key
 
     def mark_ready(self, task: Task) -> None:
+        if task.key not in self.ready_at:
+            self._event("ready", task_key=task.key, session_id=task.session_id, stage=task.stage)
         self.ready_at.setdefault(task.key, time.time())
+        self.ready_tasks[task.key] = task
+
+    def forget_ready_session(self, session_id: str) -> None:
+        for key, task in list(self.ready_tasks.items()):
+            if task.session_id == session_id:
+                self.ready_tasks.pop(key)
+                self.ready_at.pop(key, None)
 
     def wait_one(self, timeout_s: float | None = None) -> dict[str, Any] | None:
         if not self.pending:

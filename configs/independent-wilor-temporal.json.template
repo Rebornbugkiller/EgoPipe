@@ -1,0 +1,15 @@
+{
+  "repo_path": "/REPLACE_WITH_WILOR_REPOSITORY",
+  "weights": "/REPLACE_WITH_WILOR_CHECKPOINT",
+  "detector_weights": "/REPLACE_WITH_WILOR_DETECTOR_CHECKPOINT",
+  "model_config": "/REPLACE_WITH_WILOR_MODEL_CONFIG",
+  "mano_dir": "/REPLACE_WITH_AUTHORIZED_MANO_DIRECTORY",
+  "mano_mean_params": "/REPLACE_WITH_MANO_MEAN_PARAMS",
+  "model_revision": "WiLoR-fcb911312a38fa8badd30d9656a167485d61b8f9+weights-99fe3d7acff8104ecca1055df7467709506c2fa6",
+  "device": "cuda",
+  "batch_size": 16,
+  "detection_threshold": 0.3,
+  "rescale_factor": 2.0,
+  "ambiguous_detection": "highest_confidence",
+  "max_projection_rmse_px": 25
+}

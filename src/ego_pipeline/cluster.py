@@ -78,6 +78,7 @@ class NodeSpec:
     active_limit: int = 7
     prefetch_limit: int = 2
     cached_fingerprints: tuple[str, ...] = ()
+    workload: str = "session"
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.node_id):
@@ -87,8 +88,11 @@ class NodeSpec:
         for name in ("cpu_budget", "active_limit", "prefetch_limit"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是正整数")
-        if self.cpu_budget > 64 or self.active_limit > 7 or self.prefetch_limit > 2:
-            raise ValueError("本轮每节点最多 64 CPU、7 活动会话、2 预取会话")
+        if self.workload not in {"session", "long_video"}:
+            raise ValueError("workload 必须是 session 或 long_video")
+        cpu_limit, active_limit = (128, 8) if self.workload == "long_video" else (64, 7)
+        if self.cpu_budget > cpu_limit or self.active_limit > active_limit or self.prefetch_limit > 2:
+            raise ValueError(f"{self.workload} 每节点最多 {cpu_limit} CPU、{active_limit} 活动会话、2 预取会话")
         if any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in self.cached_fingerprints):
             raise ValueError("本地缓存身份必须是完整 SHA256")
 
@@ -125,6 +129,26 @@ def verify_export(output_root: Path, key: str, session_id: str) -> dict[str, Any
     if not output_root.is_dir():
         raise ClusterError("产物根目录不存在")
     store = TaskStore(output_root)
+    initial = store.lookup(key, verify=True)
+    if initial is None:
+        raise ClusterError("导出提交不存在或损坏")
+    export_task = Task.from_dict(initial["task"])
+    clip = export_task.inputs.get("session", {}).get("clip")
+    parent = clip.get("source_id") if isinstance(clip, dict) else None
+    fingerprints = export_task.inputs.get("fingerprints", {})
+    if clip and (clip.get("clip_id") != session_id or not parent or parent == session_id
+                 or clip.get("source_fingerprint") != fingerprints.get("video_path")):
+        raise ClusterError("导出片段父源或指纹不匹配")
+    parent_tasks = {}
+    if clip:
+        clip_index = store.lookup(export_task.upstream.get("index", ""), verify=True)
+        if clip_index is None:
+            raise ClusterError("片段索引缺失")
+        source_index = clip_index["task"]["upstream"].get("source_index")
+        calibration = export_task.upstream.get("calibration")
+        if not source_index or not calibration:
+            raise ClusterError("片段缺少指定源准备依赖")
+        parent_tasks = {source_index: "index", calibration: "calibration"}
     seen: dict[str, dict[str, Any]] = {}
     visiting: set[str] = set()
 
@@ -137,8 +161,20 @@ def verify_export(output_root: Path, key: str, session_id: str) -> dict[str, Any
         if result is None:
             raise ClusterError("提交或上游产物不存在、损坏或尚未成功")
         task = Task.from_dict(result["task"])
-        if task.key != task_key or task.session_id != session_id:
+        parent_task = parent and parent_tasks.get(task_key) == task.stage
+        if task.key != task_key or (task.session_id != session_id and not parent_task):
             raise ClusterError("提交任务身份不匹配")
+        if clip:
+            actual_clip = task.inputs.get("session", {}).get("clip")
+            if parent_task:
+                if task.stage == "calibration" and task.upstream.get("index") != source_index:
+                    raise ClusterError("源标定与源索引不一致")
+                actual = task.inputs.get("fingerprints", {})
+                if (actual_clip is not None or not actual.get("video_path")
+                        or any(fingerprints.get(k) != v for k, v in actual.items())):
+                    raise ClusterError("父源上游指纹不一致")
+            elif task.stage != "hand_temporal" and actual_clip != clip:
+                raise ClusterError("上游片段范围不一致")
         attempt_id = result.get("attempt_id")
         if not isinstance(attempt_id, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
             raise ClusterError("提交尝试身份不合法")
@@ -320,6 +356,8 @@ class ClusterController:
         canonical_json(payload)
         with self._mutex:
             self._prepare()
+            if self._get("meta", "source_batch"):
+                raise ClusterError("长视频批次必须原子发布已准备片段")
             old = self._get("sessions", session_id)
             if old:
                 if old["payload"] != payload or old["cost"] != cost:
@@ -329,6 +367,79 @@ class ClusterController:
                     "node_id": None, "deadline": 0, "enqueued_at": self.clock(), "started_at": None, "owner": None}
             self._record("enqueue", sessions={session_id: item})
             return self._public_session(item)
+
+    def configure_sources(self, owners: dict[str, str]) -> dict[str, Any]:
+        """固定本批源与准备节点；空片段队列不能让消费者提前退出。"""
+        if not owners or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", k)
+                             or not isinstance(v, str) or not v for k, v in owners.items()):
+            raise ValueError("必须指定合法的源 ID 和准备节点")
+        with self._mutex:
+            self._prepare()
+            old = self._get("meta", "source_batch")
+            if old:
+                if old["owners"] != owners:
+                    raise ClusterError("已配置批次不能更改源或准备节点")
+            elif self._all("sessions"):
+                raise ClusterError("片段批次必须在领活前配置")
+            else:
+                self._record("configure_sources", meta={"source_batch": {"owners": owners}, **{
+                    "source:" + sid: {"source_id": sid, "node_id": node, "status": "pending", "clip_ids": []}
+                    for sid, node in owners.items()}})
+            return self.status()
+
+    def source_status(self, source_id: str) -> dict[str, Any]:
+        with self._mutex:
+            self._prepare()
+            source = self._get("meta", "source:" + source_id)
+            if source is None:
+                raise ClusterError("源不在本批清单中")
+            return {**source, "clips": {sid: self._public_session(self._get("sessions", sid))
+                                       for sid in source["clip_ids"]}}
+
+    def publish_source_clips(self, source_id: str, node_id: str,
+                             clips: list[dict[str, Any]]) -> dict[str, Any]:
+        """同一事务登记全部片段与源准备完成，重复相同发布可安全恢复。"""
+        if not clips:
+            raise ValueError("不能发布空片段列表")
+        updates = {}
+        for entry in clips:
+            sid, payload, cost = entry["session_id"], entry["payload"], entry["cost"]
+            if (not re.fullmatch(r"clip-[0-9a-f]{32}", sid) or sid in updates
+                    or type(cost) not in (int, float) or not math.isfinite(cost) or cost <= 0):
+                raise ValueError("片段 ID、唯一性或成本无效")
+            if (payload.get("schema") != "long-video.prepared-clip.v1"
+                    or payload.get("source", {}).get("session_id") != source_id
+                    or payload.get("clip", {}).get("clip_id") != sid
+                    or payload["clip"].get("source_id") != source_id):
+                raise ValueError("片段与父源身份不匹配")
+            canonical_json(payload)
+            updates[sid] = {"session_id": sid, "payload": payload, "cost": cost, "status": "queued", "epoch": 0,
+                            "node_id": None, "deadline": 0, "enqueued_at": self.clock(), "started_at": None, "owner": None}
+        publication = digest(clips)
+        with self._mutex:
+            self._prepare()
+            source = self._get("meta", "source:" + source_id)
+            if source is None or source["node_id"] != node_id:
+                raise ClusterError("源准备节点不匹配")
+            self._node(node_id)
+            if source["status"] == "published" and source["publication"] == publication:
+                return self.source_status(source_id)
+            if source["status"] != "pending" or any(self._get("sessions", sid) for sid in updates):
+                raise ClusterError("源已终结或片段已存在，拒绝冲突发布")
+            source.update(status="published", clip_ids=list(updates), publication=publication)
+            self._record("publish_source_clips", sessions=updates, meta={"source:" + source_id: source})
+            return self.source_status(source_id)
+
+    def fail_source(self, source_id: str, node_id: str, error: str) -> dict[str, Any]:
+        with self._mutex:
+            self._prepare()
+            source = self._get("meta", "source:" + source_id)
+            if source is None or source["node_id"] != node_id or source["status"] not in {"pending", "failed"}:
+                raise ClusterError("只能由准备节点结束未发布的源")
+            if source["status"] == "pending":
+                source.update(status="failed", error=str(error)[:4096])
+                self._record("fail_source", meta={"source:" + source_id: source})
+            return self.source_status(source_id)
 
     def register(self, node: NodeSpec | dict[str, Any], observed_rate: float | None = None) -> dict[str, Any]:
         node = NodeSpec.from_dict(node) if isinstance(node, dict) else node
@@ -459,7 +570,22 @@ class ClusterController:
         return path
 
     def _verified(self, item: dict[str, Any], output_root: str | Path, key: str) -> dict[str, Any]:
-        return verify_export(self._allowed_output(output_root), key, item["session_id"])
+        root = self._allowed_output(output_root)
+        payload = item["payload"]
+        if payload.get("schema") == "long-video.prepared-clip.v1":
+            result = TaskStore(root).lookup(key, verify=True)
+            if result is None:
+                raise ClusterError("片段导出不存在或损坏")
+            upstream = result["task"]["upstream"]
+            index = TaskStore(root).lookup(upstream.get("index", ""), verify=True)
+            if (upstream.get("calibration") != payload["calibration_key"] or index is None
+                    or index["task"]["upstream"].get("source_index") != payload["source_index_key"]):
+                raise ClusterError("导出未引用领取片段的源准备产物")
+            inputs = result["task"]["inputs"]
+            if (inputs.get("session", {}).get("clip") != payload["clip"]
+                    or inputs.get("fingerprints") != payload["fingerprints"]):
+                raise ClusterError("导出与领取片段不匹配")
+        return verify_export(root, key, item["session_id"])
 
     def commit(self, lease: Lease | dict[str, Any], output_root: str | Path, export_task_key: str) -> dict[str, Any]:
         with self._mutex:
@@ -555,6 +681,12 @@ class ClusterController:
                       "draining": (self._get("meta", "control") or {}).get("draining", False),
                       "lease_seconds": self.lease_seconds, "heartbeat_seconds": self.heartbeat_seconds,
                       "at": self.clock()}
+            batch = self._get("meta", "source_batch")
+            if batch:
+                sources = [self._get("meta", "source:" + sid) for sid in batch["owners"]]
+                result["source_counts"] = {state: sum(s["status"] == state for s in sources)
+                                           for state in ("pending", "published", "failed")}
+                result["done"] = result["done"] and not result["source_counts"]["pending"]
             if node_id is not None:
                 result["node"] = {"node_id": node_id, **self._capacity(node_id)}
             return result

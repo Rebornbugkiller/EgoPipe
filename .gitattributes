@@ -1,0 +1,4 @@
+# Keep bundled upstream JavaScript distinct from application source.
+src/ego_pipeline/hand_qc/static/vendor/* linguist-vendored
+# Preserve upstream indentation while retaining other whitespace checks.
+src/ego_pipeline/hand_qc/static/vendor/*.js whitespace=-space-before-tab

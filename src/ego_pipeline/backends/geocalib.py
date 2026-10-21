@@ -52,6 +52,9 @@ class GeoCalibBackend:
         sampled_seek = self.config.get("sampled_seek", False)
         if type(sampled_seek) is not bool:
             raise BackendError("sampled_seek 必须为布尔值")
+        decoder_flush_on_close = self.config.get("decoder_flush_on_close", True)
+        if type(decoder_flush_on_close) is not bool:
+            raise BackendError("decoder_flush_on_close 必须为布尔值")
         if self.config.get("camera_model", "pinhole") != "pinhole":
             raise BackendError("v0.1 的 GeoCalib 导出仅核实了 pinhole；鱼眼请提供已知标定或显式外部适配器")
         samples = int(self.config.get("sample_frames", 8))
@@ -60,22 +63,26 @@ class GeoCalibBackend:
         indices = set(np.linspace(start, end - 1, min(len(times), samples), dtype=int).tolist())
         local_file(self.config.get("weights"), "GeoCalib weights")
         torch = dependency("torch")
-        # 默认不改旧读取方式；请求不能覆盖模型配置里的线程上限。
+        # 在原采样与像素输出完成后主动清理解码器，避免线程日志回调与析构互等。
+        # 请求不能覆盖模型配置里的线程上限或收尾策略。
         decode_started = time.perf_counter()
         if sampled_seek:
             from .sampled_frames import iter_sampled_video_frames
 
-            iterator = iter_sampled_video_frames(request, indices, decoder_threads=decoder_threads)
-        else:
-            iterator = (
-                iter_video_frames(request, selected=indices, decoder_threads=decoder_threads)
-                if decoder_threads
-                else iter_video_frames(request, selected=indices)
+            iterator = iter_sampled_video_frames(
+                request, indices, decoder_threads=decoder_threads,
+                decoder_flush_on_close=decoder_flush_on_close,
             )
+        else:
+            kwargs = {"decoder_flush_on_close": decoder_flush_on_close}
+            if decoder_threads:
+                kwargs["decoder_threads"] = decoder_threads
+            iterator = iter_video_frames(request, selected=indices, **kwargs)
         frames = [frame for _, frame in iterator]
         self.last_metrics.update(sampled_seek=sampled_seek, sampled_frames=len(frames),
                                  sample_decode_wall_s=time.perf_counter() - decode_started,
-                                 decoder_threads=decoder_threads)
+                                 decoder_threads=decoder_threads,
+                                 decoder_flush_on_close=decoder_flush_on_close)
         if not frames or any(frame.shape != frames[0].shape for frame in frames):
             raise BackendError("GeoCalib 共享内参要求采样帧尺寸一致")
         height, width = frames[0].shape[:2]

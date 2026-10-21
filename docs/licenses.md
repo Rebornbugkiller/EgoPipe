@@ -2,7 +2,7 @@
 
 代码、模型权重、MANO 资产和训练数据分别登记。代码开源不自动意味着权重可商用，也不自动授权分发标注结果或下游训练用途。当前研究阶段可以比较受限模型；没有把这些模型标成已获得商业授权。
 
-下表在 2026-09-25 读取官方公开 LICENSE／模型卡核对。正式部署还要按实际使用的 commit 和权重 revision 固定一份记录，不能只引用会变化的 `main` 分支。
+几何组件条目在 2026-09-25 读取官方公开 LICENSE／模型卡核对；新增 Caption 条目注明各自核对日期。正式部署还要按实际使用的 commit 和权重 revision 固定一份记录，不能只引用会变化的 `main` 分支。
 
 ## 当前接入组件
 
@@ -14,6 +14,8 @@
 | [MANO](https://mano.is.tue.mpg.de/license.html) | 独立 MANO 许可，官方要求注册后取得模型 | 当前取得模型时接受的许可文本、授权范围和资产版本；不会自动下载或接受条款 |
 | [Ultralytics](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) | 公开代码 AGPL-3.0；WiLoR 检测器依赖 | 实际代码／权重版本及是否另有许可，不把 WiLoR 权重许可替代它 |
 | [ORB-SLAM3](https://github.com/UZ-SLAMLab/ORB_SLAM3/blob/master/LICENSE) | 仓库代码 GPL-3.0 | 可执行文件、修改内容、词典和第三方依赖的来源及分发条件 |
+| [Cosmos3-Super](https://huggingface.co/nvidia/Cosmos3-Super) | 2026-10-21 核对官方模型卡：OpenMDW1.1，官方声明支持商业和非商业使用；caption 仅加载 Reasoner | 权重 revision `f543c56225b2e04d0ad141e29655be3a45d9c455`、插件 commit、实际运行依赖及对应条款；A800 质量和吞吐仍待验收 |
+| [Qwen3-VL-32B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct) | 2026-10-21 核对官方模型卡 Apache-2.0；caption 对照候选 | 权重 revision `0cfaf48183f594c314753d30a4c4974bc75f3ccb`、processor 与实际模型环境版本；不凭通用问答成绩承诺动作标注准确率 |
 
 WiLoR／HaWoR 的 CC-BY-NC-ND-4.0 中，NC 是非商业，ND 是禁止分享演绎材料的限制。研究中能运行模型，并不等于可以随意再分发权重、改造后的模型或把所有输出用于商业训练；具体范围应按实际条款和使用方式核对。
 

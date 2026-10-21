@@ -556,3 +556,16 @@ def test_pool_concurrent_requests_cannot_evict_active_service(tmp_path, monkeypa
     finally:
         release.set()
         pool.close()
+
+
+def test_concurrent_peak_budget_is_reserved_before_service_start(tmp_path, monkeypatch):
+    from ego_pipeline.backends import resident
+    def forbidden(*args, **kwargs):
+        raise AssertionError('must reject memory budget before starting model')
+    monkeypatch.setattr(resident, 'ResidentCommandBackend', forbidden)
+    pool = ResidentServicePool(tmp_path, {'gpu_total_memory_gb': 80, 'cooperative_feed': True})
+    try:
+        with pytest.raises(ValueError, match='并发 2'):
+            pool.run('hands', {'max_concurrent_requests': 2}, {}, 33)
+    finally:
+        pool.close()

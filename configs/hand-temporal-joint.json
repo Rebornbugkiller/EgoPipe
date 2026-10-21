@@ -1,0 +1,10 @@
+{
+  "method": "joint_solve",
+  "window_s": 0.12,
+  "polynomial_order": 2,
+  "max_gap_s": 0.1,
+  "bridge_gap_s": 0.2,
+  "joint_acceleration_weight": 1e-10,
+  "joint_huber_delta_px": 5.0,
+  "joint_irls_iterations": 4
+}

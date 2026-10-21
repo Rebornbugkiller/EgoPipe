@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EgoPipe · Caption 标注</title>
+<style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#18312c;background:#f4f7f5;color-scheme:light}*{box-sizing:border-box}body{margin:0;padding:24px}header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}h1{font-size:25px;margin:0 0 8px}p{margin:7px 0;color:#63756f;font-size:14px}button,input,select,textarea{font:inherit}button,.download{border:1px solid #cfdbd5;border-radius:7px;background:white;color:#18312c;padding:8px 12px;cursor:pointer;text-decoration:none;font-size:13px}button:hover,.download:hover{background:#e8f1eb}button:disabled{opacity:.4;cursor:default}.primary{background:#186044;color:white;border-color:#186044}.primary:hover{background:#104e36}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.layout{display:grid;grid-template-columns:minmax(300px,1fr) minmax(380px,1.08fr);gap:20px}.panel{background:white;border:1px solid #dce5df;border-radius:12px;padding:18px;min-width:0}video{width:100%;max-height:48vh;background:#11201a;border-radius:8px}#message{padding:10px 14px;background:#e8f1eb;border-radius:7px;margin-bottom:14px;white-space:pre-wrap}#message.error{background:#fff0ed;color:#9d3029}#message:empty{display:none}#progress{font-size:13px;color:#63756f}#sources{max-width:440px;min-width:200px}select,input,textarea{border:1px solid #cbd8d0;border-radius:6px;padding:8px;background:white}textarea{width:100%;min-height:115px;line-height:1.5;resize:vertical}label{font-size:13px;display:block;margin:10px 0 5px}.numbers{display:grid;grid-template-columns:1fr 1fr;gap:12px}.numbers input{width:100%}#segments{list-style:none;padding:0;max-height:52vh;overflow:auto;margin:14px 0}.segment{padding:10px 12px;border:1px solid #e0e7e2;border-radius:8px;margin-bottom:7px;cursor:pointer}.segment.active{border-color:#277955;background:#edf6f0}.segment .meta{font-size:12px;color:#63756f;margin-bottom:4px}.segment .caption{font-size:14px;line-height:1.4;overflow-wrap:anywhere}.badge{font-size:12px;padding:3px 7px;background:#edf2ef;border-radius:4px}.hint{font-size:12px;color:#63756f}#timeline{display:flex;height:28px;background:#edf2ef;border-radius:5px;position:relative;overflow:hidden;margin-top:12px}#timeline button{position:absolute;height:100%;padding:0;min-width:3px;border-radius:0;background:#c0ddca;border:1px solid white}#timeline button.active{background:#3b8d62}#editor[hidden],#empty[hidden]{display:none}#history{max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap;margin-top:10px}.destructive{color:#a23d32}#reviewer{max-width:190px}#position{font-variant-numeric:tabular-nums}details{margin-top:15px}@media(max-width:850px){body{padding:14px}.layout{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column}#segments{max-height:35vh}}
+</style></head>
+<body>
+<header><div><h1>Caption 标注</h1><p>按动作看视频，核对英文描述和起止时间。</p></div><div class="toolbar"><select id="sources" aria-label="选择视频"><option>加载中…</option></select><button id="refresh">刷新结果</button><a id="current-run" class="download" href="/caption/" hidden>返回当前批次</a></div></header>
+<div id="message" role="status"></div><div id="progress"></div>
+<div class="layout" style="margin-top:14px">
+<section class="panel"><video id="video" controls preload="metadata"></video><div id="timeline" aria-label="动作时间轴"></div><p id="position">播放时间 —</p><p class="hint">时间字段使用源视频时间戳；播放器从视频起点开始计时。模型结果均需人工复核。</p>
+<div class="toolbar"><button id="add">新增动作</button><button id="history-button">修订历史</button><a id="raw-export" class="download">导出模型原始结果</a><a id="reviewed-export" class="download">导出已保存修订</a></div><pre id="history" hidden></pre>
+</section>
+<section class="panel"><div class="toolbar"><strong id="count">动作列表</strong><span id="revision" class="badge">尚未加载</span><span id="dirty" class="hint"></span></div>
+<ul id="segments"></ul><p id="empty" hidden>当前没有动作段。可以新增遗漏动作；没有动作不等于视频已通过语义验收。</p>
+<div id="editor" hidden><div class="numbers"><div><label for="start">起点（源时间 / 秒）</label><input id="start" type="number" step="0.001"></div><div><label for="end">终点（源时间 / 秒）</label><input id="end" type="number" step="0.001"></div></div>
+<label for="caption">英文动作描述</label><textarea id="caption" lang="en" placeholder="The right hand picks up the cup…"></textarea>
+<p id="reasons" class="hint"></p><div class="toolbar"><button id="play">播放本段</button><button id="accept">接受</button><button id="reject" class="destructive">拒绝</button><button id="split">在播放位置拆分</button><button id="merge">与下一段合并</button><button id="remove" class="destructive">删除</button></div></div>
+<div class="toolbar" style="margin-top:20px"><input id="reviewer" aria-label="复核人" placeholder="复核人"><button id="save" class="primary">保存人工修订</button></div><p class="hint">原模型文件保留。保存包含整个动作列表，旧页面或旧模型版本不能覆盖新修订。</p>
+</section></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const labels={unreviewed:'待复核',accepted:'已接受',edited:'已修改',rejected:'已拒绝'};
+const initialParams=new URLSearchParams(location.search);
+const state={token:null,sid:null,runId:null,requestedRun:initialParams.get('run'),readOnly:false,canPlay:false,result:null,segments:[],revision:0,selected:-1,dirty:false,stopAt:null};
+function runQuery(){return state.requestedRun?'&run='+encodeURIComponent(state.requestedRun):'';}
+function bounds(){return state.result?.source.requested_interval||state.result?.source;}
+$('current-run').hidden=!state.requestedRun;
+const video=$('video');
+function message(text,error=false){$('message').textContent=text;$('message').classList.toggle('error',error);}
+async function api(path,options={}){const response=await fetch('/caption/api/'+path,options);const value=await response.json();if(!response.ok){const error=new Error(value.error||'请求失败');error.status=response.status;throw error;}return value;}
+function changed(){state.dirty=true;$('dirty').textContent='有未保存修改';}
+function sourceTime(){return (state.result?.source.start_s||0)+video.currentTime;}
+function select(index,seek=false){state.selected=index;render();if(seek&&state.result&&index>=0){video.currentTime=Math.max(0,state.segments[index].start_s-state.result.source.start_s);}}
+function render(){
+  const rows=$('segments'),timeline=$('timeline');rows.replaceChildren();timeline.replaceChildren();
+  $('count').textContent=`动作列表 · ${state.segments.length} 段`;$('revision').textContent=`修订 ${state.revision}`;
+  $('empty').hidden=state.segments.length!==0;$('editor').hidden=state.selected<0||!state.segments[state.selected];
+  state.segments.forEach((s,i)=>{const item=document.createElement('li');item.className='segment'+(i===state.selected?' active':'');
+    const meta=document.createElement('div');meta.className='meta';meta.textContent=`${s.start_s.toFixed(3)} – ${s.end_s.toFixed(3)} 秒 · ${labels[s.review_status]||'待复核'}`;
+    const text=document.createElement('div');text.className='caption';text.textContent=s.caption;item.append(meta,text);item.onclick=()=>select(i,true);rows.append(item);
+    const bar=document.createElement('button');const source=bounds();bar.style.left=`${100*(s.start_s-source.start_s)/(source.end_s-source.start_s)}%`;bar.style.width=`${100*(s.end_s-s.start_s)/(source.end_s-source.start_s)}%`;bar.title=`${meta.textContent} ${s.caption}`;bar.classList.toggle('active',i===state.selected);bar.onclick=()=>select(i,true);timeline.append(bar);
+  });
+  const s=state.segments[state.selected];if(s){$('start').value=s.start_s;$('end').value=s.end_s;$('caption').value=s.caption;$('reasons').textContent=(s.review_reasons||[]).join('；');}
+  $('merge').disabled=state.selected<0||state.selected>=state.segments.length-1;
+  for(const id of ['save','add','start','end','caption','accept','reject','split','merge','remove'])$(id).disabled=!state.result||state.readOnly;
+  $('merge').disabled=state.readOnly||state.selected<0||state.selected>=state.segments.length-1;
+  $('play').disabled=!state.canPlay;
+}
+async function refresh(){
+  const batch=await api('batch?'+runQuery().replace(/^&/,''));state.token=batch.csrf_token;$('progress').textContent=`批次：${batch.run_id||'暂无'} · 状态：${batch.status||'未知'} · ${batch.sessions.length} 条视频`;
+  const selectBox=$('sources');selectBox.replaceChildren();
+  for(const row of batch.sessions){const option=document.createElement('option');option.value=row.session_id;option.textContent=`${row.session_id} · ${row.status||'等待中'}`;option.disabled=!row.ready;selectBox.append(option);}
+  const sid=batch.sessions.find(s=>s.session_id===state.sid&&s.ready)?.session_id||batch.sessions.find(s=>s.ready)?.session_id;
+  if(sid){selectBox.value=sid;await load(sid);}else{state.result=null;state.segments=[];state.selected=-1;render();message('尚无可复核的结果。标注任务完成窗口后刷新此页。');}
+}
+async function load(sid){
+  const value=await api('source?id='+encodeURIComponent(sid)+runQuery());state.sid=sid;state.runId=value.run_id;state.readOnly=value.read_only;state.canPlay=value.can_play;state.result=value.result;state.segments=value.review.segments;state.revision=value.review.revision;state.dirty=false;state.stopAt=null;$('dirty').textContent='';
+  if(state.canPlay){video.src='/caption/api/media?id='+encodeURIComponent(sid)+'&version='+encodeURIComponent(state.result.result_version)+runQuery();video.onloadedmetadata=()=>{const start=state.segments[0]?.start_s??bounds().start_s;video.currentTime=Math.max(0,start-state.result.source.start_s);};}else{video.removeAttribute('src');video.load();}
+  $('raw-export').href='/caption/api/export?id='+encodeURIComponent(sid)+'&mode=raw'+runQuery();$('reviewed-export').href='/caption/api/export?id='+encodeURIComponent(sid)+'&mode=reviewed'+runQuery();$('raw-export').hidden=!state.canPlay;$('reviewed-export').hidden=!state.canPlay;$('history').hidden=true;
+  select(state.segments.length?0:-1);const range=bounds();message(`批次 ${state.runId} · 模型 ${state.result.result_version.slice(0,12)} · 结果：${state.result.status}。`+(state.canPlay?` 标注范围 ${range.start_s.toFixed(3)} – ${range.end_s.toFixed(3)} 秒；视频原点 ${state.result.source.start_s.toFixed(3)} 秒。`:' 索引或源指纹未完成，报告仅供查看。')+(state.readOnly?' 当前为只读视图。':'')+(state.result.error?'\n'+state.result.error:''));
+}
+function guard(){return !state.dirty||confirm('有未保存修改，确定离开当前结果吗？');}
+$('refresh').onclick=()=>{if(guard())refresh().catch(e=>message(e.message,true));};
+$('sources').onchange=()=>{const sid=$('sources').value;if(guard())load(sid).catch(e=>message(e.message,true));else $('sources').value=state.sid;};
+for(const [id,field] of [['start','start_s'],['end','end_s'],['caption','caption']]){$(id).oninput=()=>{const s=state.segments[state.selected];if(!s)return;s[field]=field==='caption'?$(id).value:Number($(id).value);s.review_status='edited';changed();};$(id).onchange=()=>render();}
+$('accept').onclick=()=>{state.segments[state.selected].review_status='accepted';changed();render();};
+$('reject').onclick=()=>{state.segments[state.selected].review_status='rejected';changed();render();};
+$('play').onclick=()=>{const s=state.segments[state.selected];if(!s)return;video.currentTime=Math.max(0,s.start_s-state.result.source.start_s);state.stopAt=s.end_s;video.play().catch(e=>message(e.message,true));};
+video.ontimeupdate=()=>{$('position').textContent=`播放位置：源时间 ${sourceTime().toFixed(3)} 秒`;if(state.stopAt!==null&&sourceTime()>=state.stopAt){video.pause();state.stopAt=null;}};
+video.onseeking=()=>{};
+video.onerror=()=>message('视频暂不可播放，请核对源文件是否仍可访问、内容是否改变。',true);
+$('add').onclick=()=>{if(!state.result||state.readOnly)return;const source=bounds();const start=Math.min(Math.max(sourceTime(),source.start_s),Math.max(source.start_s,source.end_s-.001));state.segments.push({id:'manual-'+crypto.randomUUID(),start_s:start,end_s:Math.min(start+1,source.end_s),caption:'',review_status:'edited',review_required:false,review_reasons:[],source_windows:[]});changed();select(state.segments.length-1);$('caption').focus();};
+$('remove').onclick=()=>{state.segments.splice(state.selected,1);changed();select(Math.min(state.selected,state.segments.length-1));};
+$('split').onclick=()=>{const s=state.segments[state.selected],at=sourceTime();if(!(s.start_s<at&&at<s.end_s)){message('请先把播放位置移到当前动作段内部。',true);return;}const second=structuredClone(s);second.id='manual-'+crypto.randomUUID();second.start_s=at;second.review_status='edited';s.end_s=at;s.review_status='edited';state.segments.splice(state.selected+1,0,second);changed();render();};
+$('merge').onclick=()=>{const s=state.segments[state.selected],next=state.segments[state.selected+1];if(!next)return;s.start_s=Math.min(s.start_s,next.start_s);s.end_s=Math.max(s.end_s,next.end_s);s.caption=s.caption+' '+next.caption;s.review_status='edited';s.source_windows=[...new Set([...(s.source_windows||[]),...(next.source_windows||[])])];state.segments.splice(state.selected+1,1);changed();render();};
+$('save').onclick=async()=>{if(!state.result)return;try{const value=await api('review',{method:'POST',headers:{'Content-Type':'application/json','X-Caption-CSRF':state.token},body:JSON.stringify({session_id:state.sid,run_id:state.runId,result_version:state.result.result_version,expected_revision:state.revision,segments:state.segments,reviewer:$('reviewer').value})});state.segments=value.segments;state.revision=value.revision;state.dirty=false;$('dirty').textContent='';render();message('人工修订已保存，模型原始结果保留。');}catch(e){message((e.status===409?'保存冲突：本地修改仍保留，请先复制需要保留的文字，再刷新结果。\n':'')+e.message,true);}};
+$('history-button').onclick=async()=>{if(!state.sid)return;try{const rows=await api('history?id='+encodeURIComponent(state.sid));$('history').textContent=rows.map(r=>`${new Date(r.created_at*1000).toLocaleString()} · ${r.reviewer} · 修订 ${r.revision} · ${r.segments.length} 段 · 模型 ${r.result_version}\n${r.segments.map(s=>`  ${s.start_s.toFixed(3)} – ${s.end_s.toFixed(3)} · ${labels[s.review_status]||s.review_status} · ${s.caption}`).join('\n')}`).join('\n\n')||'尚无人工修订';$('history').hidden=!$('history').hidden;}catch(e){message(e.message,true);}};
+window.addEventListener('beforeunload',event=>{if(state.dirty){event.preventDefault();event.returnValue='';}});
+window.addEventListener('message',event=>{if(event.origin===location.origin&&event.data?.type==='caption-pause')video.pause();});
+render();refresh().catch(e=>message(e.message,true));
+</script></body></html>

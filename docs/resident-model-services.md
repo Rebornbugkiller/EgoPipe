@@ -42,23 +42,3 @@ GPU 工作槽需要恰好一张 `CUDA_VISIBLE_DEVICES`；配置不得覆盖槽�
 常驻 DROID 的每个视频执行结束后，桥接先等待 GPU 工作完成，再运行 `gc.collect()` 和 `torch.cuda.empty_cache()`。DROID 的轨迹、关键帧和优化对象已在 `run` 返回前删除；网络仍由 `backend.network` 持有。清理只释放不再引用的对象和 allocator 未使用缓存，不改活跃模型权重，也不改输出数组。
 
 账本单列 `idle_cuda_cache_cleanup_seconds`、回收前后保留显存、释放字节数。推理峰值取清理前整个请求的高水位；下个模型准入只用清理后的 idle footprint。真实测试仍须检查 A/B/A 输出差异，不能仅凭加载次数断言没有状态串片。
-
-## GeoCalib / DROID 的 A/B/A 复现
-
-新增 `scripts/benchmark_resident_aba.py`。它先跑三个独立进程的 A/B/A，再在一个实际常驻桥接服务里跑 A/B/A。只读取服务器上的请求/模型配置，聚合 `SUMMARY.md` 不含原视频路径。详细 `comparison.json` 和请求产物留服务器。
-
-先准备，不查询或启动 GPU：
-
-```sh
-.core-venv/bin/python scripts/benchmark_resident_aba.py \
-  --backend droid --config /SERVER/droid-config.json \
-  --request-a /SERVER/request-a.json --request-b /SERVER/request-b.json \
-  --model-python /SERVER/.droid-venv/bin/python \
-  --output /SERVER/aba-preparation --peak-gb 64 --prepare-only
-```
-
-正式运行使用新输出目录，去掉 `--prepare-only`，通过 `scripts/bounded_gpu_run.py` 启动并在命令环境中显式限定单张 `CUDA_VISIBLE_DEVICES`。脚本内部最多 6600 秒，外层最多两小时。GeoCalib 改用 `--backend geocalib` 和 WiLoR/GeoCalib 环境；实际峰值由已核实记录选择。
-
-DROID 输入必须覆盖各自完整视频，从第 0 帧开始，`timestamps_s` 与 `full_timestamps_s` 完全相同，保留原有固定内参。GeoCalib 的请求必须 `calibration=null`，防止绕过真实模型。脚本不截取、不重采样、不拼接 SLAM。
-
-可选 `--diagnostic-seed N` 只在这个独立测试入口里固定随机源，生产桥接与模型配置不变；模型首次加载和 CUDA 算子仍可能带来数值差异。默认保留原始随机行为，并把冷进程 A 重复差异与常驻 A 重复差异并列。加载次数、服务身份、PTS、有效标记和原始数值分别报告。`status=complete` 只代表测量结束，`output_equivalence_passed` 才表示所有对照逐项完全一致。

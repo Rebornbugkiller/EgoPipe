@@ -82,7 +82,7 @@ class ReviewStore:
             if self.root is None:
                 return {"snapshot": None, "name": "未加载原始视频预检", "mode": "report",
                         "rules_revision": "未配置", "calibrated": False, "summary": {}, "rows": [],
-                        "notice": "当前已启用手部标注质检。加载原始视频预检结果请使用 --precheck-dir。"}
+                        "notice": "尚未加载原始视频预检。可使用已配置的标注模块，或指定预检输出目录。"}
             rows = []
             for sid, r in self.reports.items():
                 a = r["analysis"]
@@ -170,15 +170,21 @@ class ReviewStore:
 class ReviewServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root, host="127.0.0.1", port=8766, hand_qc_root=None):
+    def __init__(self, root, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
         if host not in {"127.0.0.1", "localhost"}:
             raise ValueError("质检工作台仅绑定本机；远程访问请使用 SSH 端口转发")
-        if root is None and hand_qc_root is None:
-            raise ValueError("请指定预检或手部质检结果目录")
+        if root is None and hand_qc_root is None and caption_root is None:
+            raise ValueError("请指定预检、手部质检或 Caption 结果目录")
         self.store = ReviewStore(root)
         from ..hand_qc.web import make_handler
 
-        self.hand_qc_handler = make_handler(hand_qc_root or Path(root) / "hand-qc")
+        self.hand_qc_handler = make_handler(hand_qc_root or Path(root) / "hand-qc") if (hand_qc_root or root) else None
+        self.caption_handler = None
+        if caption_root is not None:
+            from ..caption.web import make_handler as make_caption_handler
+
+            self.caption_handler = make_caption_handler(caption_root)
+        self.caption_only = root is None and hand_qc_root is None
         self.csrf = secrets.token_urlsafe(32)
         super().__init__((host, port), ReviewHandler)
 
@@ -230,8 +236,20 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.send_headers(302, "text/plain", 0, {"Location": "/hand-qc/"})
             return
         if url.path.startswith("/hand-qc/"):
+            if self.server.hand_qc_handler is None:
+                raise WebError(404, "尚未配置手部标注质检目录")
             # 同一监听端口、同一 HTTP 请求；复用模块处理器，不创建第二个服务或转发端口。
             handler = self.server.hand_qc_handler.__new__(self.server.hand_qc_handler)
+            handler.__dict__.update(self.__dict__)
+            getattr(handler, "do_" + self.command)()
+            return
+        if url.path == "/caption":
+            self.send_headers(302, "text/plain", 0, {"Location": "/caption/"})
+            return
+        if url.path.startswith("/caption/"):
+            if self.server.caption_handler is None:
+                raise WebError(404, "尚未配置 Caption 结果目录，请指定 --caption-dir")
+            handler = self.server.caption_handler.__new__(self.server.caption_handler)
             handler.__dict__.update(self.__dict__)
             getattr(handler, "do_" + self.command)()
             return
@@ -284,6 +302,27 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     extra={"Content-Disposition": f'attachment; filename="{parts[2]}"'},
                 )
         assets = {"/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css"}
+        if url.path in ("/", "/app.js"):
+            content = (UI / assets[url.path]).read_text()
+            if url.path == "/":
+                content = content.replace('</nav>', '<a id="nav-caption" class="nav-item" href="#caption">'
+                                          '<svg><use href="#i-film" /></svg><span>Caption 标注</span></a></nav>', 1)
+                content = content.replace('<div id="precheck-view">',
+                                          '<section id="caption-view" hidden><iframe id="caption-frame" '
+                                          'title="Caption 标注与人工复核" '
+                                          'style="width:100%;height:calc(100vh - 130px);border:0"></iframe></section>'
+                                          '<div id="precheck-view">', 1)
+                content = content.replace('<div class="module-tabs" role="group" aria-label="质检模块">',
+                                          '<div class="module-tabs" role="group" aria-label="质检模块">'
+                                          '<a id="module-caption" class="button" href="#caption">Caption 标注</a>', 1)
+            else:
+                content += "\n" + CAPTION_SHELL_SCRIPT.replace("CAPTION_ONLY_DEFAULT", str(self.server.caption_only).lower())
+            payload = content.encode()
+            self.send_headers(200, "text/html; charset=utf-8" if url.path == "/" else "text/javascript; charset=utf-8",
+                              len(payload))
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
         if url.path in assets:
             path = UI / assets[url.path]
             return self.file(path, (mimetypes.guess_type(path)[0] or "text/plain") + "; charset=utf-8")
@@ -348,7 +387,40 @@ class ReviewHandler(BaseHTTPRequestHandler):
     do_POST = handle_request
 
 
-def serve(root, host="127.0.0.1", port=8766, hand_qc_root=None):
-    with ReviewServer(root, host, port, hand_qc_root) as server:
+CAPTION_SHELL_SCRIPT = """
+function showCaptionModule() {
+  const caption = location.hash === '#caption';
+  document.getElementById('caption-view').hidden = !caption;
+  document.getElementById('nav-caption').classList.toggle('active', caption);
+  document.getElementById('module-caption').classList.toggle('active', caption);
+  document.getElementById('module-caption').setAttribute('aria-pressed', String(caption));
+  const frame = document.getElementById('caption-frame');
+  if (caption) {
+    document.getElementById('precheck-view').hidden = true;
+    document.getElementById('hand-qc-view').hidden = true;
+    document.getElementById('module-title').textContent = 'Caption 标注';
+    for (const id of ['nav-all', 'nav-review', 'nav-hand-qc', 'module-precheck', 'module-hand-qc']) {
+      document.getElementById(id).classList.remove('active');
+    }
+    document.getElementById('module-precheck').setAttribute('aria-pressed', 'false');
+    document.getElementById('module-hand-qc').setAttribute('aria-pressed', 'false');
+    document.querySelectorAll('#precheck-view video').forEach(v => v.pause());
+    const handFrame = document.getElementById('hand-qc-frame');
+    if (handFrame.contentWindow) handFrame.contentWindow.postMessage({type:'qc-pause'}, location.origin);
+    if (!frame.getAttribute('src')) frame.src = '/caption/';
+  } else if (frame.contentWindow) {
+    frame.contentWindow.postMessage({type:'caption-pause'}, location.origin);
+  }
+}
+const preCaptionRenderOverview = renderOverview;
+renderOverview = function() { preCaptionRenderOverview(); showCaptionModule(); };
+window.addEventListener('hashchange', showCaptionModule);
+if (CAPTION_ONLY_DEFAULT && !location.hash) location.hash = 'caption';
+showCaptionModule();
+"""
+
+
+def serve(root, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
+    with ReviewServer(root, host, port, hand_qc_root, caption_root) as server:
         print(f"质检工作台：http://{host}:{server.server_port}，按 Ctrl+C 停止", flush=True)
         server.serve_forever()

@@ -9,9 +9,9 @@ import uuid
 from pathlib import Path
 
 from ..store import write_json
-from . import SCHEMA
+from . import READABLE_SCHEMAS, SCHEMA
 from .evaluation import evaluate
-from .service import collect, open_run, run
+from .service import INPUT_PATHS, collect, open_run, run
 from .settings import load, validate
 
 
@@ -76,7 +76,7 @@ class Workbench:
                 rows = []
                 for path in sorted(self.jobs_dir.glob("*.json"), reverse=True):
                     row = json.loads(path.read_text())
-                    if row.get("schema_version") != SCHEMA:
+                    if row.get("schema_version") not in READABLE_SCHEMAS:
                         continue
                     if lease and row["status"] == "running":
                         row.update(status="interrupted", error="服务已中断；任务未完成，请重新提交", finished_s=time.time())
@@ -118,7 +118,7 @@ class Workbench:
                             raise ValueError("请填写视频和标注路径，或提供 JSONL 清单路径")
                         rows = [dict(r) for r in rows]
                         for row in rows:
-                            for key in ("video_path", "hands_path", "calibration_path"):
+                            for key in INPUT_PATHS:
                                 if row.get(key):
                                     if not isinstance(row[key], str) or "://" in row[key]:
                                         raise ValueError(f"{key} 必须为本地路径")
@@ -129,7 +129,7 @@ class Workbench:
                         manifest.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
                     sources = collect(manifest)
                     if any(Path(row[k]).is_relative_to(self.root) for row in sources
-                           for k in ("video_path", "hands_path", "calibration_path") if row.get(k)):
+                           for k in INPUT_PATHS if row.get(k)):
                         raise ValueError("输入文件不能位于质检输出目录内")
                     job["progress"]["total"] = len(sources)
                     job["manifest_path"] = str(manifest)

@@ -133,8 +133,10 @@
       "batch_size": 16,
       "detection_threshold": 0.3,
       "rescale_factor": 2.0,
-      "ambiguous_detection": "reject",
       "max_projection_rmse_px": 25,
+      "model_assets": {
+        "bridge_config": "/REPLACE_WITH_PRIVATE_CONFIG_DIRECTORY/independent-wilor-temporal.json"
+      },
       "backend": "resident_command",
       "argv": [
         "/REPLACE_WITH_WILOR_ENV/bin/python",
@@ -143,7 +145,7 @@
         "--backend",
         "wilor",
         "--config",
-        "/REPLACE_WITH_PROJECT_ROOT/configs/independent-wilor.json",
+        "/REPLACE_WITH_PRIVATE_CONFIG_DIRECTORY/independent-wilor-temporal.json",
         "--request",
         "{request}",
         "--response",
@@ -171,6 +173,19 @@
       "prefetch_frames": 2,
       "double_buffer": true,
       "decoder_flush_on_close": true
+    },
+    "hand_temporal": {
+      "enabled": true,
+      "backend": "temporal",
+      "resources": {"cpus": 1, "gpus": 0},
+      "parameters": {
+        "method": "local_poly",
+        "translation_space": "ray",
+        "window_s": 0.12,
+        "depth_window_s": 0.3,
+        "polynomial_order": 2,
+        "max_gap_s": 0.1
+      }
     }
   },
   "index_decoder_threads": 4,

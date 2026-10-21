@@ -20,6 +20,35 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Ego 视频标注、恢复与评测")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="只读检查本机依赖，不下载权重")
+    catalog = sub.add_parser("catalog", help="保存已分类、去重的原始数据索引并导出运行清单")
+    catalog_sub = catalog.add_subparsers(dest="catalog_command", required=True)
+    catalog_import = catalog_sub.add_parser("import", help="按 JSONL 文件 SHA256 幂等导入元数据")
+    catalog_import.add_argument("--manifest", required=True)
+    catalog_import.add_argument("--expected-sha256", help="预期的完整 JSONL SHA256，防止用错版本")
+    catalog_summary = catalog_sub.add_parser("summary", help="查看批次、分类、时长和源文件规模")
+    catalog_export = catalog_sub.add_parser("export", help="按分类和时长导出，不启动视频处理")
+    for command in (catalog_import, catalog_summary, catalog_export):
+        command.add_argument("--db", default="artifacts/source-catalog/catalog.sqlite",
+                             help="本机 SQLite 路径，默认 artifacts/source-catalog/catalog.sqlite")
+    for command in (catalog_summary, catalog_export):
+        command.add_argument("--import-id", help="指定导入批次 SHA256，默认最新成功导入")
+    catalog_export.add_argument("--output", required=True, help="新的 JSONL 文件，不覆盖已有文件")
+    catalog_export.add_argument("--format", choices=("sessions", "precheck", "raw"), default="sessions")
+    catalog_export.add_argument("--level1", help="一级分类，沿用原清单")
+    catalog_export.add_argument("--level2", help="二级分类，沿用原清单")
+    catalog_export.add_argument("--min-duration-sec", type=float)
+    catalog_export.add_argument("--max-duration-sec", type=float)
+    catalog_export.add_argument("--limit", type=int)
+    catalog_export.add_argument("--verify-local", action="store_true",
+                                help="在视频所在节点核对所有选中文件存在且大小一致")
+    caption = sub.add_parser("caption", help="独立生成英文动作与起止时间，可恢复失败窗口")
+    caption.add_argument("--manifest", required=True, help="视频会话或 caption 准入 JSONL")
+    caption.add_argument("--config", required=True, help="独立 caption YAML/JSON 配置")
+    caption.add_argument("--output", required=True)
+    caption_eval = sub.add_parser("caption-evaluate", help="用人工真值比较 caption 模型，不自行生成真值")
+    caption_eval.add_argument("--prediction", action="append", required=True, help="caption 输出目录，可重复")
+    caption_eval.add_argument("--gold", help="人工动作区间与各版本复核记录 JSON")
+    caption_eval.add_argument("--output", required=True)
     hand_qc = sub.add_parser("hand-qc", help="独立检查已有手部标注，不修改源数据")
     hand_qc.add_argument("--manifest", required=True, help="含 id、video_path、hands_path 的 JSONL")
     hand_qc.add_argument("--config", help="手部质检 JSON/YAML 配置")
@@ -54,10 +83,11 @@ def _parser() -> argparse.ArgumentParser:
     precheck_verify.add_argument("--route", choices=("handpose", "caption"), required=True)
     precheck_verify.add_argument("--config", required=True)
     precheck_web = sub.add_parser("precheck-web", help="打开原始视频质检与人工复核工作台")
-    precheck_web.add_argument("--run-dir", required=True, help="含 latest.json 的预检输出目录")
+    precheck_web.add_argument("--run-dir", help="含 latest.json 的预检输出目录；也可仅加载 --caption-dir")
     precheck_web.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
     precheck_web.add_argument("--port", type=int, default=8766)
     precheck_web.add_argument("--hand-qc-dir", help="手部标注质检目录；默认使用预检目录下的 hand-qc")
+    precheck_web.add_argument("--caption-dir", help="独立 caption 结果目录，可单独加载")
     demo = sub.add_parser("demo", help="生成明确标注的合成工程样例")
     demo.add_argument("--output", required=True)
     demo.add_argument("--seconds", type=int, default=4)
@@ -93,6 +123,7 @@ def _parser() -> argparse.ArgumentParser:
     smooth.add_argument("--output", required=True, help="必须尚不存在的独立输出目录")
     smooth.add_argument("--config", help="仅时序参数的 JSON/YAML 文件")
     smooth.add_argument("--camera", help="可选 camera.npz，同时导出处理后的 57D NPZ/Parquet")
+    smooth.add_argument("--calibration", help="相机内参 JSON；joint_solve 必填")
     return parser
 
 
@@ -111,7 +142,32 @@ def _serve_review(output: str, port: int) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        if args.command == "precheck":
+        if args.command == "catalog":
+            from .source_catalog import catalog_summary, export_catalog, import_catalog
+
+            if args.catalog_command == "import":
+                result = import_catalog(args.manifest, args.db, expected_sha256=args.expected_sha256)
+            elif args.catalog_command == "summary":
+                result = catalog_summary(args.db, import_id=args.import_id)
+            else:
+                result = export_catalog(
+                    args.db, args.output, format=args.format, import_id=args.import_id,
+                    level1=args.level1, level2=args.level2, min_duration_sec=args.min_duration_sec,
+                    max_duration_sec=args.max_duration_sec, limit=args.limit, verify_local=args.verify_local,
+                )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == "caption":
+            from .caption.service import run_caption
+            from .caption.settings import load_settings
+
+            result = run_caption(args.manifest, args.output, load_settings(args.config))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["status"] == "succeeded" else 1
+        elif args.command == "caption-evaluate":
+            from .caption.evaluation import evaluate
+
+            print(json.dumps(evaluate(args.prediction, args.gold, args.output), ensure_ascii=False, indent=2))
+        elif args.command == "precheck":
             from .precheck.service import run_precheck
             from .precheck.settings import load_settings
 
@@ -140,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "precheck-web":
             from .precheck.web import serve
 
-            serve(args.run_dir, args.host, args.port, args.hand_qc_dir)
+            serve(args.run_dir, args.host, args.port, args.hand_qc_dir, args.caption_dir)
         elif args.command == "hand-qc":
             from .hand_qc.service import run as run_hand_qc
             from .hand_qc.settings import load as load_hand_qc
@@ -186,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             parameters = yaml.safe_load(Path(args.config).read_text()) if args.config else None
             if parameters is not None and not isinstance(parameters, dict):
                 raise ValueError("时序参数必须为 JSON/YAML 对象")
-            print(smooth_hands(args.hands, args.output, parameters, args.camera))
+            print(smooth_hands(args.hands, args.output, parameters, args.camera, args.calibration))
         elif args.command == "run":
             from .pipeline import run_pipeline
 

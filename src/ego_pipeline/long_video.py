@@ -13,6 +13,7 @@ from .config import source_version, validate_long_video
 from .contracts import digest
 from .executor import make_executor
 from .model_versions import freeze_model_versions
+from .scheduling_limits import in_flight_room, split_in_flight
 from .store import artifact, write_json
 from .streaming import (
     _fingerprint,
@@ -42,18 +43,21 @@ def _prepare_source(session, config, cache, queued_at):
         "status": "failed" if error else "succeeded", "includes": ["fingerprint", "cache_copy", "cache_verify"]}
 
 
-def run_long_video(sessions, config, root, progress=print, *, executor=None, close_executor=True):
+def run_long_video(sessions, config, root, progress=print, *, executor=None, close_executor=True, clip_source=None):
     validate_long_video(config)
+    if clip_source is not None and (not config.get("task_store_root") or not config.get("cluster", {}).get("node_id")
+                                    or config.get("task_key_version") != 2 or not close_executor):
+        raise ValueError("跨机片段要求共享 task_store_root、节点身份、v2 任务键和退出清理")
     if any(s.right_video_path or s.imu_path for s in sessions):
         raise ValueError("长视频独立片段模式当前仅支持单目；双目/IMU 保持整视频模式")
     if len({s.session_id for s in sessions}) != len(sessions):
         raise ValueError("长视频源 session_id 不得重复")
     root = Path(root).resolve()
     with run_lock(root):
-        return _run(sessions, config, root, progress, executor, close_executor)
+        return _run(sessions, config, root, progress, executor, close_executor, clip_source)
 
 
-def _run(sessions, config, root, progress, shared_executor, close_executor):
+def _run(sessions, config, root, progress, shared_executor, close_executor, clip_source):
     started = time.time()
     config = deepcopy(config)
     config["stages"] = freeze_model_versions(config["stages"])
@@ -81,16 +85,52 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
     waiting, clips_waiting = deque(sessions), deque()
     last_admitted_source = None
     sources, clips, fingerprints, running = {}, {}, {}, {}
+    source_sequence = 0
     stages = deque(("index", "calibration", "camera", "hands"))
     summary = {"run_id": run_id, "started_at": started, "config": config, "code_version": version,
                "scheduler": "long_video", "sessions": {}, "sources": {}, "task_count": 0,
                "cached_tasks": 0, "executed_video_hours": 0.0, "peak_active_sessions": 0,
                "peak_in_flight": 0, "termination_reason": "completed", "task_metrics": [],
                "initialization_seconds": time.time() - started, "excluded_video_hours": 0.0,
-               "source_preparation": []}
+               "source_preparation": [], "source_admissions": [],
+               "peak_active_sources": 0, "peak_preparing_sources": 0}
+
+    def own_sources():
+        return [c for c in sources.values() if not c.get("foreign")]
+
+    def active_source_count():
+        return sum(not c["preparing_ahead"] for c in own_sources())
+
+    def global_source(c):
+        now = time.monotonic()
+        if now - c.get("global_status_at", -10) >= .5:
+            c["global_status"] = clip_source.client.source_status(c["session"]["session_id"])
+            c["global_status_at"] = now
+        return c["global_status"]
+
+    def receive_clips():
+        from .prepared_clips import validate_payload
+        for sid, payload in clip_source.take_payloads(max(0, limits["active_sessions"] - len(clips) - len(clips_waiting))):
+            source, index, index_path, calibration_path = validate_payload(payload, config)
+            if sid != payload["clip"]["clip_id"]:
+                raise ValueError("领取租约与片段 ID 不一致")
+            parent = source.session_id
+            if parent not in sources:
+                c = _context(source.to_dict())
+                c.update(source=source, is_long_source=True, foreign=True, leaves={}, admitted_at=time.time(),
+                    preparing_ahead=False, source_sequence=-1, expected_fingerprints=payload["fingerprints"],
+                    index=index, index_path=index_path, calibration_path=calibration_path,
+                    upstream={"index": payload["source_index_key"], "calibration": payload["calibration_key"]},
+                    scheduled={"index", "calibration"})
+                sources[parent] = c
+            elif sources[parent].get("fingerprints", sources[parent].get("expected_fingerprints")) != payload["fingerprints"]:
+                raise ValueError("借入源与本节点上下文不一致")
+            sources[parent]["leaves"][sid] = payload["clip"]
+            clips_waiting.append((parent, payload["clip"]))
 
     def persist():
-        summary["active_sessions"], summary["active_sources"] = len(clips), len(sources)
+        summary["active_sessions"], summary["active_sources"] = len(clips), active_source_count()
+        summary["preparing_sources"] = len(own_sources()) - summary["active_sources"]
         summary["in_flight"] = len(running) + len(fingerprints)
         write_json(root / "runs" / f"{run_id}.json", summary)
         write_json(root / "latest-run.json", summary)
@@ -106,7 +146,8 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                     "coordinate_scope": "independent_clip", "coordinate_segment_id": clip_id,
                     "parent_clip_id": parent_clip, "cut_reason": "buffer_capacity" if parent_clip else "duration"}
             source["leaves"][clip_id] = clip
-            clips_waiting.append((source["session"]["session_id"], clip))
+            if clip_source is None:
+                clips_waiting.append((source["session"]["session_id"], clip))
         write_json(root / "source-plans" / (source["session"]["session_id"] + ".json"), {
             "source_id": source["session"]["session_id"], "source_index_path": source["index_path"],
             "fingerprints": source["fingerprints"], "segments": list(source["leaves"].values()),
@@ -115,7 +156,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
     def make_clip(parent, clip):
         source = sources[parent]
         c = _context({**source["session"], "session_id": clip["clip_id"], "clip": clip}, parent=parent)
-        c.update(fingerprints=source["fingerprints"], source_index_path=source["index_path"],
+        c.update(source_index_path=source["index_path"],
                  source_index_key=source["upstream"]["index"])
         return c
 
@@ -129,6 +170,10 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
 
     def refresh_clip(c):
         source = sources[c["parent"]]
+        if "fingerprints" in source:
+            c["fingerprints"] = source["fingerprints"]
+        if source["errors"] and not c["errors"]:
+            c["errors"].extend(source["errors"])
         if "calibration_path" in source:
             c["calibration_path"] = source["calibration_path"]
             c["upstream"]["calibration"] = source["upstream"]["calibration"]
@@ -137,7 +182,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                 c["errors"].append(source["results"]["calibration"])
 
     def ready(c, stage):
-        if "fingerprints" not in c:
+        if "fingerprints" not in c or c.get("foreign") or c["errors"]:
             return None
         if stage == "index":
             return {} if stage not in c["scheduled"] else None
@@ -145,7 +190,7 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             return None
         if c["parent"] is None:
             if stage == "calibration":
-                return {} if stage not in c["scheduled"] else None
+                return {} if not c["preparing_ahead"] and stage not in c["scheduled"] else None
             return None
         if "calibration_path" not in c:
             return None
@@ -184,7 +229,11 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         if stage == "index":
             c["index"] = json.loads(Path(c["index_path"]).read_text())
             if c["parent"] is None:
-                add_segments(c, plan_video_segments(c["index"], target_s=options["target_s"], max_s=options["max_s"]))
+                segments = plan_video_segments(c["index"], target_s=options["target_s"], max_s=options["max_s"])
+                if c["preparing_ahead"]:
+                    c["prepared_segments"] = segments
+                else:
+                    add_segments(c, segments)
             else:
                 c["hand_ranges"] = hand_frame_ranges(c["index"], window_s=options["hand_chunk_s"])
         elif stage == "hands":
@@ -205,11 +254,16 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             progress(f"已导出片段：{sid}")
 
     def close_clip(sid, c):
+        if hasattr(executor, "forget_ready_session"):
+            executor.forget_ready_session(sid)
         if sid not in summary["sessions"]:
             error = c["errors"][0]
             summary["sessions"][sid] = {**error, "session_id": sid, "errors": c["errors"], "clip": c["session"]["clip"]}
             camera_error = next((e for e in c["errors"] if e.get("error_code") == "droid_buffer_capacity"), None)
-            if camera_error:
+            if camera_error and clip_source is not None:
+                summary["sessions"][sid].update(status="failed", error_type="UnsupportedDynamicClipSplit",
+                    error="跨机片段租约当前不支持运行中二分；本片段失败，不发布未登记子片段")
+            if camera_error and clip_source is None:
                 source = sources[c["parent"]]
                 children = bisect_video_segment(source["index"], c["session"]["clip"],
                                                 max_depth=options["max_split_depth"])
@@ -217,12 +271,18 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                     source["leaves"].pop(sid)
                     summary["sessions"][sid]["superseded_by_split"] = True
                     add_segments(source, children, sid)
+        if clip_source is not None:
+            clip_source.complete(sid, summary["sessions"][sid], config["task_store_root"])
         del clips[sid]
 
     def source_result(c, final=False):
         leaves = list(c["leaves"])
         statuses = [summary["sessions"].get(sid, {}).get("status", "incomplete") for sid in leaves]
-        if c["errors"] and not leaves:
+        if clip_source is not None and not c.get("foreign") and c.get("published"):
+            known = c.get("global_status") if final else global_source(c)
+            if known:
+                statuses = [row["status"] for row in known["clips"].values()]
+        if c["errors"] and (not leaves or c.get("publication_failed")):
             status = "failed"
         elif leaves and all(s == "succeeded" for s in statuses):
             status = "succeeded"
@@ -232,26 +292,53 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             status = "failed"
         else:
             status = "incomplete" if final else "running"
+        completed_hours = sum(summary["sessions"].get(sid, {}).get("video_hours", 0)
+                              for sid in leaves if summary["sessions"].get(sid, {}).get("status") == "succeeded")
+        if clip_source is not None and not c.get("foreign") and c.get("global_status"):
+            completed_hours = sum(c["leaves"][sid]["duration_s"] / 3600
+                for sid, row in c["global_status"]["clips"].items() if row["status"] == "succeeded")
         return {"source_id": c["session"]["session_id"], "status": status, "clip_ids": leaves,
+            **({"produced_here": not c.get("foreign", False)} if clip_source is not None else {}),
             "errors": c["errors"], "duration_s": c.get("index", {}).get("duration_s"),
-            "completed_video_hours": sum(summary["sessions"].get(sid, {}).get("video_hours", 0)
-                for sid in leaves if summary["sessions"].get(sid, {}).get("status") == "succeeded"),
+            "completed_video_hours": completed_hours,
             "motion_precheck": c.get("index", {}).get("motion_precheck"), "excluded_video_hours": 0.0}
 
     try:
-        while waiting or sources or clips or clips_waiting or running or fingerprints:
+        while waiting or sources or clips or clips_waiting or running or fingerprints or (clip_source is not None and not clip_source.done()):
             now = time.time()
+            if clip_source is not None:
+                clip_source.check()
             if now >= deadline:
                 summary["termination_reason"] = "deadline"
                 break
-            while waiting and now < admission and len(sources) < options["source_slots"]:
+            # 只提前做指纹/本地缓存/索引；标定和片段必须等正式源槽空出。
+            # 按最初接纳顺序晋升，不能使用被公平调度轮转过的 sources 字典顺序。
+            for c in sorted(own_sources(), key=lambda value: value["source_sequence"]):
+                if now >= admission or active_source_count() >= options["source_slots"]:
+                    break
+                if c["preparing_ahead"] and not c["errors"]:
+                    c["preparing_ahead"] = False
+                    c["admission_record"]["geometry_admitted_at"] = time.time()
+                    if "prepared_segments" in c:
+                        add_segments(c, c.pop("prepared_segments"))
+            while (waiting and now < admission
+                   and len(own_sources()) < options["source_slots"] + options["source_prepare_ahead"]):
                 session = waiting.popleft()
                 c = _context(session.to_dict())
-                c.update(source=session, is_long_source=True, leaves={}, admitted_at=time.time())
+                ahead = active_source_count() >= options["source_slots"]
+                record = {"source_id": session.session_id, "preparation_admitted_at": time.time(),
+                          "geometry_admitted_at": None if ahead else time.time()}
+                c.update(source=session, is_long_source=True, leaves={}, admitted_at=time.time(),
+                         preparing_ahead=ahead, source_sequence=source_sequence, admission_record=record)
+                source_sequence += 1
+                summary["source_admissions"].append(record)
                 sources[session.session_id] = c
+            summary["peak_active_sources"] = max(summary["peak_active_sources"], active_source_count())
+            summary["peak_preparing_sources"] = max(summary["peak_preparing_sources"],
+                                                    len(own_sources()) - active_source_count())
             for sid, c in sources.items():
                 if (len(fingerprints) >= limits["fingerprint_slots"]
-                        or len(running) + len(fingerprints) >= limits["in_flight"]):
+                        or not in_flight_room(limits, (entry[0] for entry in running.values()), "cpu", len(fingerprints))):
                     break
                 if "fingerprint" not in c["scheduled"]:
                     c["scheduled"].add("fingerprint")
@@ -266,10 +353,31 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                     if error:
                         sources[sid]["errors"].append(error)
                     else:
-                        sources[sid]["fingerprints"] = value
+                        c = sources[sid]
+                        if c.get("expected_fingerprints", value) != value:
+                            if cache is not None:
+                                cache.release(value["video_path"])
+                            raise ValueError("借入视频实际指纹与源准备不一致")
+                        c["fingerprints"] = value
                 except Exception as exc:
                     sources[sid]["errors"].append({"session_id": sid, "stage": "fingerprint", "status": "failed",
                         "error_type": type(exc).__name__, "error": str(exc)})
+            if clip_source is not None:
+                from .prepared_clips import payload_for
+                for c in own_sources():
+                    if c.get("published") or c.get("publication_failed"):
+                        continue
+                    sid = c["session"]["session_id"]
+                    if c["errors"] and not c["pending"]:
+                        clip_source.client.fail_source(sid, clip_source.node.node_id, str(c["errors"][0]))
+                        c["publication_failed"] = True
+                    elif c["leaves"] and "calibration_path" in c:
+                        entries = [{"session_id": clip["clip_id"], "cost": clip["duration_s"],
+                                    "payload": payload_for(c, clip, config)} for clip in c["leaves"].values()]
+                        clip_source.client.publish_source_clips(sid, clip_source.node.node_id, entries)
+                        c["published"] = True
+                if now < admission:
+                    receive_clips()
             while clips_waiting and now < admission and len(clips) < limits["active_sessions"]:
                 position = next((i for i, (parent, _) in enumerate(clips_waiting)
                                  if parent != last_admitted_source), 0)
@@ -282,7 +390,8 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
             for c in clips.values():
                 refresh_clip(c)
             changed = True
-            while changed and len(running) + len(fingerprints) < limits["in_flight"]:
+            while changed and (split_in_flight(limits) or
+                               len(running) + len(fingerprints) < limits["in_flight"]):
                 changed = False
                 priority = limits.get("geometry_priority_stages", [])
                 ordered = [s for s in stages if s in priority] + [s for s in stages if s not in priority]
@@ -298,6 +407,9 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                             continue  # 同内容多源先等唯一在途任务提交，随后从账本复用。
                         if hasattr(executor, "mark_ready"):
                             executor.mark_ready(task)
+                        kind = "geometry" if task.resources.gpus else "cpu"
+                        if not in_flight_room(limits, (entry[0] for entry in running.values()), kind, len(fingerprints)):
+                            continue
                         if not executor.capacity(task):
                             continue
                         executor.submit(task)
@@ -339,11 +451,20 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
                 fatal = any(e.get("stage") in {"fingerprint", "index"} for e in c["errors"])
                 children_finished = bool(c["leaves"]) and all(
                     cid in summary["sessions"] for cid in c["leaves"])
+                if clip_source is not None:
+                    if c.get("foreign"):
+                        children_finished = clip_source.done() and not any(x["parent"] == sid for x in clips.values())
+                    elif c.get("published"):
+                        children_finished = all(x["status"] in {"succeeded", "failed"}
+                                                for x in global_source(c)["clips"].values())
+                    fatal = c.get("publication_failed", False) if not c.get("foreign") else False
                 if not (fatal or children_finished):
                     continue
                 summary["sources"][sid] = source_result(c, True)
                 if cache is not None and "fingerprints" in c:
                     cache.release(c["fingerprints"]["video_path"])
+                if hasattr(executor, "forget_ready_session"):
+                    executor.forget_ready_session(sid)
                 del sources[sid]
                 persist()
             if now >= admission and not running and not fingerprints and not clips:
@@ -376,6 +497,25 @@ def _run(sessions, config, root, progress, shared_executor, close_executor):
         pool.shutdown(wait=False, cancel_futures=True)
         if close_executor or summary["termination_reason"] != "completed":
             executor.close()
+            # 本地 close 不保证忙线程已退出。只释放从未发布片段且无在途索引
+            # 的预备源；其他源保留原有审计缓存，不能删除可能还在使用的文件。
+            if cache is not None:
+                for c in sources.values():
+                    if c["preparing_ahead"] and not c["pending"] and "fingerprints" in c:
+                        cache.release(c["fingerprints"]["video_path"])
+
+                def release_preparation(future):
+                    if not future.cancelled() and future.exception() is None:
+                        value, error, _ = future.result()
+                        if error is None and value is not None:
+                            cache.release(value["video_path"])
+
+                for future in fingerprints:
+                    future.add_done_callback(release_preparation)
+        if clip_source is not None:
+            clip_source.close()
+            summary["cluster"] = {"claimed": clip_source.claimed, "completed": clip_source.completed,
+                                  "close_errors": clip_source.close_errors}
         summary["cleanup_finished_at"] = time.time()
         summary["total_wall_s"] = summary["cleanup_finished_at"] - started
         summary["first_clip_latency_s"] = (summary["first_clip_completed_at"] - started

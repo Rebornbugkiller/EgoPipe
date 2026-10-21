@@ -1,0 +1,23 @@
+# 与 Cosmos 顺序使用同一组空闲 GPU，不同时启动两个模型。
+model:
+  id: Qwen/Qwen3-VL-32B-Instruct
+  revision: 0cfaf48183f594c314753d30a4c4974bc75f3ccb
+  processor_revision: 0cfaf48183f594c314753d30a4c4974bc75f3ccb
+  runtime_revision: vllm-0.19.1-cu128-torch-2.10.0+cu128-transformers-5.5.1
+  base_url: http://127.0.0.1:8001/v1
+  api_key_env: null
+  timeout_s: 600
+  temperature: 0.2
+  max_tokens: 4096
+  seed: 0
+window_s: 30
+context_s: 3
+sample_fps: 4
+refine_fps: 8
+max_retries: 2
+retry_backoff_s: 1
+concurrency: 1
+precheck_config: null
+# 复制到现场配置后，填写本轮监督器 service-accounting.json 的绝对路径。
+service_accounting: null
+allow_unattested_service: false
