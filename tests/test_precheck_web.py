@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_precheck import jsonl, settings, video
 
-from ego_pipeline.cli import _parser
+from ego_pipeline.cli import _parser, main
 from ego_pipeline.precheck import service
 from ego_pipeline.precheck.web import ReviewServer
 
@@ -102,6 +102,83 @@ def test_workspace_reads_real_reports_and_null_metrics(batch):
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
     assert request(server, "/evidence/good/0")[0] == 200
+
+
+def test_unconfigured_caption_has_embeddable_empty_page_but_no_results(batch):
+    server, root, _ = batch
+    status, headers, content = request(server, "/caption/")
+    assert status == 200
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert "尚未配置 Caption 结果目录" in content.decode()
+    assert b"--caption-dir" in content
+    assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" not in headers["Content-Security-Policy"]
+    assert int(headers["Content-Length"]) == len(content)
+    status, head_headers, body = request(server, "/caption/", "HEAD")
+    assert status == 200 and body == b""
+    assert head_headers["Content-Length"] == headers["Content-Length"]
+    assert head_headers["Content-Security-Policy"] == headers["Content-Security-Policy"]
+    assert request(server, "/caption/")[2] == content  # No per-request result or source is invented.
+    for path in ("/caption/api/batch", "/caption/api/source?id=demo", "/caption/unknown"):
+        status, api_headers, body = request(server, path)
+        assert status == 404
+        assert json.loads(body) == {"error": "尚未配置 Caption 结果目录，请指定 --caption-dir"}
+        assert "frame-ancestors 'none'" in api_headers["Content-Security-Policy"]
+    assert request(server, "/caption/", "POST", "{}")[0] == 404
+    assert request(server, "/caption/", headers={"Origin": "https://elsewhere.example"})[0] == 403
+    assert request(server, "/caption/", headers={"Host": "elsewhere.example"})[0] == 403
+    assert "frame-ancestors 'none'" in request(server, "/")[1]["Content-Security-Policy"]
+    assert not list(root.rglob("captions.json"))
+
+
+def test_empty_workspace_starts_without_creating_module_directories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with running(None) as server:
+        assert server.caption_only is False
+        assert server.default_module == "precheck"
+        assert server.hand_qc_handler is None and server.caption_handler is None
+        listing = data(server, "/api/batch")
+        assert listing["snapshot"] is None and listing["rows"] == []
+        assert listing["name"] == "未加载原始视频预检" and listing["notice"]
+        status, headers, home = request(server, "/")
+        assert status == 200 and b'data-default-module="precheck"' in home
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        assert b"if (false && !location.hash)" in request(server, "/app.js")[2]
+        for path, label, flag in (("/hand-qc/", "手部标注质检", "--hand-qc-dir"),
+                                  ("/caption/", "Caption", "--caption-dir")):
+            status, headers, body = request(server, path)
+            assert status == 200 and label in body.decode() and flag in body.decode()
+            assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+            status, head_headers, empty = request(server, path, "HEAD")
+            assert status == 200 and empty == b""
+            assert head_headers["Content-Length"] == str(len(body))
+            assert head_headers["Content-Security-Policy"] == headers["Content-Security-Policy"]
+            assert request(server, path, "POST", "{}")[0] == 404
+        for path in ("/hand-qc/api/workbench", "/hand-qc/api/batch", "/caption/api/batch"):
+            status, headers, body = request(server, path)
+            assert status == 404 and set(json.loads(body)) == {"error"}
+            assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        assert request(server, "/api/report/missing")[0] == 409
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_empty_workspace_cli_and_explicit_bad_precheck_directory(tmp_path, monkeypatch):
+    args = _parser().parse_args(["precheck-web"])
+    assert args.run_dir is args.hand_qc_dir is args.caption_dir is None
+    calls = []
+    monkeypatch.setattr("ego_pipeline.precheck.web.serve", lambda *args: calls.append(args))
+    assert main(["precheck-web"]) == 0
+    assert calls == [(None, "127.0.0.1", 8766, None, None)]
+    missing = tmp_path / "removed-precheck"
+    with pytest.raises(FileNotFoundError):
+        ReviewServer(missing, port=0)
+    assert not missing.exists()
+    broken = tmp_path / "broken-precheck"
+    broken.mkdir()
+    (broken / "latest.json").write_text("invalid JSON")
+    with pytest.raises(ValueError):
+        ReviewServer(broken, port=0)
+    assert not (broken / "hand-qc").exists()
 
 
 def test_video_stream_supports_seek_and_head(batch):
@@ -264,6 +341,7 @@ def test_hand_qc_command_uses_unified_shell_without_precheck(tmp_path):
         try:
             status, _, page = request(server, "/")
             assert status == 200 and b'nav-hand-qc' in page and b'precheck-view' in page
+            assert b'data-default-module="hand-qc"' in page
             assert data(server, "/api/batch")["snapshot"] is None
             assert data(server, "/api/batch")["rows"] == []
             assert data(server, "/hand-qc/api/workbench")["batches"] == []
@@ -284,6 +362,7 @@ def test_both_commands_share_shell_and_existing_precheck(batch):
         thread.start()
         try:
             assert request(server, "/")[2] == request(original, "/")[2]
+            assert b'data-default-module="precheck"' in request(server, "/")[2]
             assert data(server, "/api/batch")["snapshot"] == data(original, "/api/batch")["snapshot"]
             assert len(data(server, "/api/batch")["rows"]) == 3
         finally:

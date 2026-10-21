@@ -149,14 +149,25 @@ def test_caption_only_shell_range_and_safe_rendering(batch):
     with running(root) as server:
         status, headers, home = request(server, "/")
         assert status == 200 and b'nav-caption' in home and b'caption-frame' in home
+        assert b'data-default-module="caption"' in home
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         script = request(server, "/app.js")[2]
         assert b"if (true && !location.hash)" in script
+        assert b"new URLSearchParams(location.search)" in script
+        assert b"target.searchParams.set('run', params.get('run'))" in script
+        assert b"if (!frame.getAttribute('src')) {" in script
         assert data(server, "/api/batch")["snapshot"] is None
-        assert request(server, "/hand-qc/")[0] == 404
+        assert request(server, "/hand-qc/")[0] == 200
+        assert request(server, "/hand-qc/api/workbench")[0] == 404
         assert request(server, "/caption")[0] == 302
         status, headers, page = request(server, "/caption/")
         assert status == 200 and "'nonce-" in headers["Content-Security-Policy"]
+        assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+        assert "frame-ancestors 'none'" not in headers["Content-Security-Policy"]
+        status, head_headers, body = request(server, "/caption/", "HEAD")
+        assert status == 200 and body == b""
+        assert head_headers["Content-Length"] == headers["Content-Length"]
+        assert "frame-ancestors 'self'" in head_headers["Content-Security-Policy"]
         assert b's.start_s-state.result.source.start_s' in page
         assert b'text.textContent=s.caption' in page
         batch_data = data(server, "/caption/api/batch")
@@ -178,6 +189,30 @@ def test_caption_only_shell_range_and_safe_rendering(batch):
         assert request(server, "/caption/api/media?id=one", "HEAD")[2] == b""
         for value in ("bytes=9999-", "bytes=-0", "bytes=5-2", "bytes=1-2,5-6"):
             assert request(server, "/caption/api/media?id=one", headers={"Range": value})[0] == 416
+
+
+def test_caption_frame_policy_is_single_and_blocks_other_origins(batch):
+    root, _, _, _ = batch
+    with running(root) as server:
+        for path, ancestors in (("/", "'none'"), ("/caption/", "'self'"),
+                                ("/caption/api/batch", "'none'"), ("/caption/missing", "'none'")):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                policies = response.headers.get_all("Content-Security-Policy")
+                assert len(policies) == 1
+                assert f"frame-ancestors {ancestors}" in policies[0]
+                assert "frame-ancestors *" not in policies[0]
+                response.read()
+            finally:
+                connection.close()
+        for method in ("GET", "HEAD"):
+            status, _, body = request(server, "/caption/", method,
+                                      headers={"Origin": "https://elsewhere.example"})
+            assert status == 403
+            if method == "HEAD":
+                assert body == b""
 
 
 def test_http_csrf_fingerprint_conflict_and_export(batch):

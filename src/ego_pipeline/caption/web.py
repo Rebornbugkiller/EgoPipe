@@ -114,7 +114,9 @@ def make_handler(root):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            for key, value in (headers or {}).items():
+            response_headers = {"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+                                **(headers or {})}
+            for key, value in response_headers.items():
                 self.send_header(key, value)
             self.end_headers()
             if self.command != "HEAD":

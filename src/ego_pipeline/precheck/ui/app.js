@@ -114,6 +114,10 @@ const state = {
   saving: false,
   toastTimer: null,
 };
+function workbenchDefaultModule() {
+  const value = document.body.dataset.defaultModule;
+  return ["precheck", "hand-qc", "caption"].includes(value) ? value : "precheck";
+}
 const esc = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -326,12 +330,13 @@ async function applyFilter() {
 }
 async function refresh() {
   const button = $("refresh");
+  const previousBatch = state.batch;
   button.disabled = true;
   $("global-error").hidden = true;
   try {
     const batch = await api("/api/batch");
     state.batch = batch;
-    if (batch.snapshot === null && !location.hash) location.hash = "hand-qc";
+    if (batch.snapshot === null && !location.hash) location.hash = workbenchDefaultModule();
     renderOverview();
     renderList();
     const rows = filtered(),
@@ -340,6 +345,8 @@ async function refresh() {
         : rows[0]?.source_id;
     await selectVideo(selected || null, true);
   } catch (e) {
+    $("batch-name").textContent = previousBatch?.snapshot ? "预检更新失败" : "预检加载失败";
+    $("batch-name").title = e.message;
     $("global-error").textContent = e.message;
     $("global-error").hidden = false;
   } finally {
@@ -854,7 +861,9 @@ $("help").addEventListener("click", () => $("help-dialog").showModal());
 $("close-help").addEventListener("click", () => $("help-dialog").close());
 const initialQuery = new URLSearchParams(location.search);
 if (!location.hash && (initialQuery.has("run") || initialQuery.has("qc_view"))) {
-  location.hash = "hand-qc";
+  location.hash = initialQuery.has("qc_view") || workbenchDefaultModule() !== "caption" ? "hand-qc" : "caption";
+} else if (!location.hash && workbenchDefaultModule() !== "precheck") {
+  location.hash = workbenchDefaultModule();
 }
 refresh();
 

@@ -185,6 +185,7 @@ sample_sources.json
 !/tests/test_caption_backend.py
 !/tests/test_caption_service.py
 !/tests/test_caption_web.py
+!/tests/test_workbench_shell.py
 !/tests/test_caption_evaluation.py
 !/tests/test_caption_deploy.py
 

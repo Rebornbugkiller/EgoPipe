@@ -20,6 +20,17 @@ from .service import ReviewConflict, import_review_records, load_snapshot, revie
 
 UI = Path(__file__).with_name("ui")
 STATES = ("pass", "exclude", "review", "error")
+MODULE_NOT_CONFIGURED_PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{module} · 尚未配置</title></head>
+<body style="font-family:system-ui,sans-serif;color:#18312c;background:#f4f7f5;padding:32px">
+<main style="max-width:720px;margin:auto"><h1>尚未配置 {module} 结果目录</h1>
+<p>当前工作台没有加载 {module} 结果。</p>
+<p>生成结果后，在启动工作台时使用 <code>{flag}</code> 指定结果目录。</p>
+<p>例如：<code>ego-pipeline precheck-web {flag} /path/to/{result_dir}</code></p>
+</main></body></html>
+"""
 
 
 class WebError(Exception):
@@ -170,11 +181,9 @@ class ReviewStore:
 class ReviewServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
+    def __init__(self, root=None, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
         if host not in {"127.0.0.1", "localhost"}:
             raise ValueError("质检工作台仅绑定本机；远程访问请使用 SSH 端口转发")
-        if root is None and hand_qc_root is None and caption_root is None:
-            raise ValueError("请指定预检、手部质检或 Caption 结果目录")
         self.store = ReviewStore(root)
         from ..hand_qc.web import make_handler
 
@@ -184,7 +193,9 @@ class ReviewServer(ThreadingHTTPServer):
             from ..caption.web import make_handler as make_caption_handler
 
             self.caption_handler = make_caption_handler(caption_root)
-        self.caption_only = root is None and hand_qc_root is None
+        self.caption_only = caption_root is not None and root is None and hand_qc_root is None
+        self.default_module = "caption" if self.caption_only else (
+            "hand-qc" if hand_qc_root is not None and root is None and caption_root is None else "precheck")
         self.csrf = secrets.token_urlsafe(32)
         super().__init__((host, port), ReviewHandler)
 
@@ -195,7 +206,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def log_message(self, *unused):
         pass
 
-    def send_headers(self, status, mime, length=None, extra=None):
+    def send_headers(self, status, mime, length=None, extra=None, *, allow_same_origin_frame=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
@@ -203,7 +214,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "media-src 'self'; connect-src 'self'; frame-ancestors "
+            + ("'self'" if allow_same_origin_frame else "'none'"),
         )
         if length is not None:
             self.send_header("Content-Length", str(length))
@@ -214,6 +227,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def json(self, value, status=200):
         payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
         self.send_headers(status, "application/json; charset=utf-8", len(payload))
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def empty_module(self, module, flag, result_dir):
+        payload = MODULE_NOT_CONFIGURED_PAGE.format(module=module, flag=flag, result_dir=result_dir).encode()
+        self.send_headers(200, "text/html; charset=utf-8", len(payload), allow_same_origin_frame=True)
         if self.command != "HEAD":
             self.wfile.write(payload)
 
@@ -237,6 +256,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         if url.path.startswith("/hand-qc/"):
             if self.server.hand_qc_handler is None:
+                if url.path == "/hand-qc/" and self.command in {"GET", "HEAD"}:
+                    return self.empty_module("手部标注质检", "--hand-qc-dir", "hand-qc-results")
                 raise WebError(404, "尚未配置手部标注质检目录")
             # 同一监听端口、同一 HTTP 请求；复用模块处理器，不创建第二个服务或转发端口。
             handler = self.server.hand_qc_handler.__new__(self.server.hand_qc_handler)
@@ -248,6 +269,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         if url.path.startswith("/caption/"):
             if self.server.caption_handler is None:
+                if url.path == "/caption/" and self.command in {"GET", "HEAD"}:
+                    return self.empty_module("Caption", "--caption-dir", "caption-results")
                 raise WebError(404, "尚未配置 Caption 结果目录，请指定 --caption-dir")
             handler = self.server.caption_handler.__new__(self.server.caption_handler)
             handler.__dict__.update(self.__dict__)
@@ -305,6 +328,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if url.path in ("/", "/app.js"):
             content = (UI / assets[url.path]).read_text()
             if url.path == "/":
+                content = content.replace('<body>', f'<body data-default-module="{self.server.default_module}">', 1)
                 content = content.replace('</nav>', '<a id="nav-caption" class="nav-item" href="#caption">'
                                           '<svg><use href="#i-film" /></svg><span>Caption 标注</span></a></nav>', 1)
                 content = content.replace('<div id="precheck-view">',
@@ -407,7 +431,12 @@ function showCaptionModule() {
     document.querySelectorAll('#precheck-view video').forEach(v => v.pause());
     const handFrame = document.getElementById('hand-qc-frame');
     if (handFrame.contentWindow) handFrame.contentWindow.postMessage({type:'qc-pause'}, location.origin);
-    if (!frame.getAttribute('src')) frame.src = '/caption/';
+    if (!frame.getAttribute('src')) {
+      const params = new URLSearchParams(location.search);
+      const target = new URL('/caption/', location.origin);
+      if (params.has('run')) target.searchParams.set('run', params.get('run'));
+      frame.src = target.pathname + target.search;
+    }
   } else if (frame.contentWindow) {
     frame.contentWindow.postMessage({type:'caption-pause'}, location.origin);
   }
@@ -420,7 +449,7 @@ showCaptionModule();
 """
 
 
-def serve(root, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
+def serve(root=None, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
     with ReviewServer(root, host, port, hand_qc_root, caption_root) as server:
         print(f"质检工作台：http://{host}:{server.server_port}，按 Ctrl+C 停止", flush=True)
         server.serve_forever()
