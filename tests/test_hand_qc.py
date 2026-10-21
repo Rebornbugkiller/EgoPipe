@@ -1,11 +1,13 @@
 """手部质检的证据边界、媒体对齐、源保护与人工评估。"""
 
 import copy
+import http.client
 import json
 import threading
 import urllib.error
 import urllib.request
 from fractions import Fraction
+from http.server import ThreadingHTTPServer
 
 import av
 import numpy as np
@@ -499,6 +501,119 @@ def test_workbench_empty_http_and_invalid_input(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.fixture(params=["mounted", "standalone"])
+def forwarded_hand_http(tmp_path, request):
+    root = tmp_path / "out"
+    if request.param == "mounted":
+        server = ReviewServer(None, hand_qc_root=root, port=0)
+    else:
+        from ego_pipeline.hand_qc.web import make_handler
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(root))
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=.01), daemon=True)
+    thread.start()
+    try:
+        yield server, root
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def hand_http_request(server, path, method="GET", headers=(), body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    try:
+        # Preserve duplicate or missing Host/Origin headers to exercise the actual HTTP boundary.
+        connection.putrequest(method, "/hand-qc" + path, skip_host=True, skip_accept_encoding=True)
+        for name, value in headers:
+            connection.putheader(name, value)
+        payload = json.dumps(body).encode() if body is not None else None
+        if payload is not None:
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(len(payload)))
+        connection.endheaders(payload)
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8766", "localhost:8766"])
+def test_hand_qc_forwarded_port_supports_get_head_and_token_protected_post(forwarded_hand_http, tmp_path, host):
+    server, root = forwarded_hand_http
+    assert server.server_port != 8766
+    manifest, _, _ = dataset(tmp_path / "input", n=4)
+    result = run(manifest, root)
+    headers = [("Host", host), ("Origin", "http://" + host)]
+    status, _, content = hand_http_request(server, "/api/workbench", headers=headers)
+    assert status == 200
+    token = json.loads(content)["token"]
+    status, response_headers, content = hand_http_request(server, "/api/workbench", "HEAD", headers)
+    assert status == 200 and int(response_headers["Content-Length"]) > 0 and content == b""
+    status, _, content = hand_http_request(server, "/api/source?id=sample", headers=headers)
+    assert status == 200
+    report = json.loads(content)
+    body = {"kind": "audit", "run_id": result["run_id"], "source_id": "sample", "reviewer": "test",
+            "start_s": report["start_s"], "end_s": report["end_s"], "complete": True, "issues": []}
+    for auth in ([], [("X-QC-Token", "wrong")]):
+        assert hand_http_request(server, "/api/review", "POST", headers + auth, body)[0] == 403
+    assert history(open_run(root)[0]) == []
+    status, _, content = hand_http_request(server, "/api/review", "POST",
+                                         headers + [("X-QC-Token", token)], body)
+    assert status == 200 and json.loads(content)["saved"]
+    assert len(history(open_run(root)[0])) == 1
+
+
+@pytest.mark.parametrize("host", [
+    "elsewhere.example:8766", "0.0.0.0:8766", "127.0.0.2:8766", "[::1]:8766",
+    "user@localhost:8766", "user:password@127.0.0.1:8766", "localhost:8766/other",
+    "localhost:8766?query", "localhost:8766#fragment", "localhost:", "localhost:0",
+    "localhost:65536", "localhost:-1", "localhost:abc", "localhost:8766.evil.example",
+    "localhost.evil.example:8766", "127.0.0.1.evil.example:8766", "localhost:8766 ",
+])
+def test_hand_qc_rejects_malformed_or_non_loopback_forwarded_host(forwarded_hand_http, host):
+    server, _ = forwarded_hand_http
+    status, _, content = hand_http_request(server, "/api/workbench", headers=[("Host", "127.0.0.1:8766")])
+    assert status == 200
+    headers = [("Host", host), ("X-QC-Token", json.loads(content)["token"])]
+    for method in ("GET", "HEAD", "POST"):
+        path = "/api/jobs" if method == "POST" else "/api/workbench"
+        assert hand_http_request(server, path, method, headers, {} if method == "POST" else None)[0] == 403
+
+
+@pytest.mark.parametrize("origin", [
+    "http://127.0.0.1:18866", "http://localhost:8766", "https://127.0.0.1:8766",
+    "http://127.0.0.1:8766/", "http://user@127.0.0.1:8766", "null", "",
+    "http://127.0.0.1:8766.evil.example", "http://127.0.0.1:8766 http://elsewhere.example",
+])
+def test_hand_qc_rejects_mismatched_or_malformed_origin_for_every_method(forwarded_hand_http, origin):
+    server, _ = forwarded_hand_http
+    status, _, content = hand_http_request(server, "/api/workbench", headers=[("Host", "127.0.0.1:8766")])
+    assert status == 200
+    headers = [("Host", "127.0.0.1:8766"), ("Origin", origin), ("X-QC-Token", json.loads(content)["token"])]
+    for method in ("GET", "HEAD", "POST"):
+        path = "/api/jobs" if method == "POST" else "/api/workbench"
+        assert hand_http_request(server, path, method, headers, {} if method == "POST" else None)[0] == 403
+
+
+@pytest.mark.parametrize("headers", [
+    [], [("Host", "127.0.0.1:8766"), ("Host", "127.0.0.1:8766")],
+    [("Host", "127.0.0.1:8766"), ("Host", "elsewhere.example")],
+    [("Host", "127.0.0.1:8766"), ("Origin", "http://127.0.0.1:8766"),
+     ("Origin", "http://127.0.0.1:8766")],
+    [("Host", "127.0.0.1:8766"), ("Origin", "http://127.0.0.1:8766"),
+     ("Origin", "http://elsewhere.example")],
+])
+def test_hand_qc_rejects_missing_host_and_duplicate_host_or_origin(forwarded_hand_http, headers):
+    server, _ = forwarded_hand_http
+    status, _, content = hand_http_request(server, "/api/workbench", headers=[("Host", "127.0.0.1:8766")])
+    assert status == 200
+    headers = headers + [("X-QC-Token", json.loads(content)["token"])]
+    for method in ("GET", "HEAD", "POST"):
+        path = "/api/jobs" if method == "POST" else "/api/workbench"
+        assert hand_http_request(server, path, method, headers, {} if method == "POST" else None)[0] == 403
 
 
 def test_motion_corroboration_scoped():

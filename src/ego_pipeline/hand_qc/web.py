@@ -94,8 +94,19 @@ def make_handler(root):
                 self.wfile.write(content)
 
         def allowed_host(self):
-            expected = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
-            return self.headers.get("Host") in expected
+            # SSH 转发的本地端口可以不同于监听端口；仍只接受严格的本机地址。
+            hosts = self.headers.get_all("Host", [])
+            host = hosts[0] if len(hosts) == 1 else ""
+            if not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host):
+                return False
+            try:
+                port = urlsplit("http://" + host).port
+            except ValueError:
+                return False
+            if port is not None and not 1 <= port <= 65535:
+                return False
+            origins = self.headers.get_all("Origin", [])
+            return not origins or (len(origins) == 1 and origins[0] == f"http://{host}")
 
         def do_HEAD(self):
             self.do_GET()
@@ -204,9 +215,7 @@ def make_handler(root):
                 self.send(400, {"error": str(exc)})
 
         def do_POST(self):
-            origin = self.headers.get("Origin")
-            expected_origin = f"http://{self.headers.get('Host')}"
-            if (not self.allowed_host() or (origin and origin != expected_origin) or
+            if (not self.allowed_host() or
                     not secrets.compare_digest(self.headers.get("X-QC-Token", ""), token)):
                 self.send(403, {"error": "复核请求来源无效"})
                 return
