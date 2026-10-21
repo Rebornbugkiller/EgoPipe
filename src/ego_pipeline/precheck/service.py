@@ -22,7 +22,7 @@ from ..contracts import digest, file_digest
 from ..store import write_json
 from . import ANALYZER_VERSION, ROUTES, SCHEMA_VERSION
 from .output import publish
-from .policy import apply_reviews, deduplicate, evaluate_policy, reviewable
+from .policy import apply_reviews, deduplicate, evaluate_policy, review_kind, reviewable
 from .settings import validate_settings
 
 
@@ -344,10 +344,12 @@ def import_review_records(root, incoming, *, expected_snapshot=None):
         for item in incoming:
             if not isinstance(item, dict):
                 raise ValueError("复核记录必须是对象")
+            kind = review_kind(item)
             report = by_id.get(item.get("report_id"))
             if report is None:
                 raise ValueError("复核必须引用当前报告 report_id")
-            if item.get("route") not in ROUTES or item.get("decision") not in {"pass", "exclude"}:
+            allowed = ("pass", "exclude", "review") if kind == "ai" else ("pass", "exclude")
+            if item.get("route") not in ROUTES or item.get("decision") not in allowed:
                 raise ValueError("复核 route／decision 无效")
             if any(not isinstance(item.get(k), str) or not item[k].strip() for k in ("reviewer", "evidence")):
                 raise ValueError("复核必须提供 reviewer 和 evidence")
@@ -355,10 +357,11 @@ def import_review_records(root, incoming, *, expected_snapshot=None):
                     or item.get("rules_revision") != report["rules_revision"]):
                 raise ValueError("复核源指纹或规则版本不一致")
             if item["decision"] == "pass" and not reviewable(report, item["route"]):
-                raise ValueError("损坏、检测失败、覆盖不足或显示／时间轴异常不能人工伪造通过")
+                raise ValueError("损坏、检测失败、覆盖不足或显示／时间轴异常不能通过复核改成通过")
             if file_digest(report["source"]["video_path"]) != item["source_sha256"]:
                 raise ValueError("源文件已变化，请重新预检")
-            history.append({**item, "review_id": uuid.uuid4().hex, "reviewed_at": time.time()})
+            history.append({**item, "review_kind": kind,
+                            "review_id": uuid.uuid4().hex, "reviewed_at": time.time()})
         # Rebuild from policy, rather than retaining a previous duplicate/manual decision.
         reports = copy.deepcopy(reports)
         for report in reports:

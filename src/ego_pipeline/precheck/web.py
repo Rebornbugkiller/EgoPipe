@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import ROUTES
-from .policy import evaluate_policy, reviewable
+from .policy import evaluate_policy, review_kind, reviewable
 from .service import ReviewConflict, import_review_records, load_snapshot, reviews_history
 
 UI = Path(__file__).with_name("ui")
@@ -145,7 +145,8 @@ class ReviewStore:
                 "can_pass": {route: reviewable(r, route) for route in ROUTES},
                 "can_review": bool(source.get("sha256")) and media_state(r) == "available",
                 "history": [
-                    h for h in reviews_history(self.root) if h.get("source_sha256") == source.get("sha256")
+                    {**h, "review_kind": review_kind(h)}
+                    for h in reviews_history(self.root) if h.get("source_sha256") == source.get("sha256")
                 ],
                 "mode": self.config["mode"],
                 "rules": self.config["rules"],
@@ -171,6 +172,10 @@ class ReviewStore:
         if len(body["reviewer"]) > 100 or len(body["evidence"]) > 4000:
             raise WebError(400, "复核人最长 100 字，理由最长 4000 字")
         incoming = {key: body[key].strip() for key in fields}
+        try:
+            incoming["review_kind"] = review_kind(body)
+        except ValueError as exc:
+            raise WebError(400, str(exc)) from exc
         with self.lock:
             self.check_snapshot(body["snapshot"])
             result = import_review_records(self.root, [incoming], expected_snapshot=body["snapshot"])

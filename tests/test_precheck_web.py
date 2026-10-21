@@ -213,9 +213,11 @@ def test_video_stream_supports_seek_and_head(batch):
     assert request(server, "/media/missing")[0] == 409
 
 
-def test_saved_review_creates_snapshot_history_and_keeps_report_mode_closed(batch):
+@pytest.mark.parametrize("review_kind", [None, "human", "ai"])
+def test_saved_review_creates_snapshot_history_and_keeps_report_mode_closed(batch, review_kind):
     server, root, _ = batch
-    payload, headers = review_payload(server)
+    kind_field = {} if review_kind is None else {"review_kind": review_kind}
+    payload, headers = review_payload(server, **kind_field)
     assert post(server, payload, headers)[0] == 200
     detail = data(server, "/api/report/good")
     assert detail["snapshot"] != payload["snapshot"]
@@ -223,6 +225,12 @@ def test_saved_review_creates_snapshot_history_and_keeps_report_mode_closed(batc
     assert detail["report"]["routes"]["handpose"]["decision"] == "review"
     assert detail["machine_routes"]["caption"]["decision"] == "review"
     assert detail["history"][0]["reviewer"] == "测试复核人"
+    expected_kind = review_kind or "human"
+    assert detail["history"][0]["review_kind"] == expected_kind
+    assert detail["report"]["routes"]["caption"]["review"]["review_kind"] == expected_kind
+    assert detail["report"]["routes"]["caption"]["reasons"] == [
+        "ai_review" if expected_kind == "ai" else "manual_review"]
+    assert data(server, "/api/batch")["rows"][0]["routes"]["caption"]["review"]["review_kind"] == expected_kind
     assert not request(server, "/api/export/accepted.caption.jsonl")[2]
     assert len(request(server, "/api/export/candidates.caption.jsonl")[2].splitlines()) == 1
     assert len(service.reviews_history(root)) == 1
@@ -235,6 +243,45 @@ def test_saved_review_creates_snapshot_history_and_keeps_report_mode_closed(batc
     assert len(service.reviews_history(root)) == 2
 
 
+def test_review_kind_rejects_unknown_values_without_writing(batch):
+    server, root, _ = batch
+    for value in ("", "AI", "robot", None, True, [], {}):
+        payload, headers = review_payload(server, review_kind=value)
+        status, _, body = post(server, payload, headers)
+        assert status == 400 and "review_kind" in json.loads(body)["error"]
+    assert not service.reviews_history(root)
+
+
+@pytest.mark.parametrize("sid,expected", [("good", "review"), ("broken", "exclude")])
+def test_ai_anomaly_is_saved_for_human_without_admission(batch, sid, expected):
+    server, root, _ = batch
+    evidence = "AI 发现手部遮挡或检查异常，需要人工确认，暂不送标"
+    payload, headers = review_payload(server, sid, route="handpose", review_kind="ai",
+                                      decision="review", evidence=evidence)
+    assert post(server, payload, headers)[0] == 200
+    detail = data(server, f"/api/report/{sid}")
+    assert detail["report"]["routes"]["handpose"]["decision"] == expected
+    assert detail["report"]["routes"]["handpose"]["review"]["decision"] == "review"
+    assert detail["report"]["routes"]["handpose"]["review"]["evidence"] == evidence
+    assert detail["history"][-1]["review_kind"] == "ai"
+    assert not request(server, "/api/export/accepted.handpose.jsonl")[2]
+    assert len(service.reviews_history(root)) == 1
+
+
+def test_legacy_review_history_defaults_to_human(batch):
+    server, root, _ = batch
+    payload, _ = review_payload(server)
+    legacy = {key: value for key, value in payload.items() if key != "snapshot"}
+    legacy.update(reviewed_at=1, review_id="legacy-human")
+    (root / "reviews.json").write_text(json.dumps([legacy]))
+    _, reports, config = service.load_snapshot(root)
+    service.finish_batch(root, reports, config, {})
+    detail = data(server, "/api/report/good")
+    assert detail["history"][0]["review_kind"] == "human"
+    assert detail["report"]["routes"]["caption"]["reasons"] == ["manual_review"]
+    assert detail["report"]["routes"]["caption"]["review"]["review_kind"] == "human"
+
+
 def test_review_rejects_invalid_or_forged_inputs_without_writing(batch):
     server, root, _ = batch
     for sid, changes in [
@@ -245,6 +292,7 @@ def test_review_rejects_invalid_or_forged_inputs_without_writing(batch):
         ("broken", {}),
         ("missing", {}),
         ("good", {"decision": "review"}),
+        ("good", {"decision": "review", "review_kind": "human"}),
     ]:
         payload, headers = review_payload(server, sid, **changes)
         assert post(server, payload, headers)[0] == 400

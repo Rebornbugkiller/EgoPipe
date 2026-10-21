@@ -16,6 +16,7 @@ const icons = {
 const reasons = {
   calibrated_rules_passed: "已满足当前规则",
   manual_review: "已有人工复核结论",
+  ai_review: "已有 AI 质检结论",
   exact_duplicate: "完全重复的视频",
   invalid_media: "视频文件损坏或无有效视频流",
   check_failed: "检查未完成",
@@ -98,7 +99,7 @@ const groups = {
 };
 const state = {
   batch: null,
-  route: "caption",
+  route: new URLSearchParams(location.search).get("route") === "handpose" ? "handpose" : "caption",
   status: "all",
   query: "",
   sort: "review",
@@ -166,8 +167,16 @@ const date = (value) =>
   finite(value)
     ? new Date(value * 1000).toLocaleString("zh-CN", { hour12: false })
     : "—";
-const badge = (status, prefix = "") =>
-  `<span class="badge ${esc(status)}">${esc(prefix)}${esc(labels[status] || status)}</span>`;
+const badge = (status, prefix = "", label = labels[status] || status) =>
+  `<span class="badge ${esc(status)}">${esc(prefix)}${esc(label)}</span>`;
+const reviewLabel = (review) => review?.review_kind === "ai" ? "AI 质检" : "人工复核";
+const outcomeLabel = (outcome) => {
+  const label = labels[outcome.decision] || outcome.decision;
+  if (outcome.review?.review_kind !== "ai") return label;
+  if (outcome.review.decision === "review" && outcome.decision !== "review") return label;
+  return `AI 质检${label}`;
+};
+const outcomeBadge = (outcome, prefix = "") => badge(outcome.decision, prefix, outcomeLabel(outcome));
 function reason(code) {
   if (reasons[code]) return reasons[code];
   if (code.startsWith("policy:"))
@@ -293,16 +302,17 @@ function renderList() {
   $("video-list").innerHTML = visible.length
     ? visible
         .map((r) => {
-          const status = r.routes[state.route].decision;
+          const outcome = r.routes[state.route], status = outcome.decision;
           const title = r.provenance?.title || r.name;
           const note = r.routes[state.route].reasons?.includes(
             "exact_duplicate",
           )
             ? "重复副本"
-            : r.routes[state.route].review
-              ? "人工判定"
+            : outcome.review
+              ? outcome.review.review_kind === "ai" && outcome.review.decision === "review"
+                ? "AI 建议人工复核" : reviewLabel(outcome.review)
               : `${r.sample_count} 个均匀样本`;
-          return `<button class="video-row ${state.selected === r.source_id ? "selected" : ""}" data-id="${esc(r.source_id)}" aria-label="${esc(title)}，${esc(labels[status])}" aria-pressed="${state.selected === r.source_id}"><span class="thumb">${icon("film")}${r.has_evidence ? `<img src="${evidenceUrl(r.source_id)}" loading="lazy" alt="">` : ""}<span class="thumb-time">${time(r.duration_s)}</span></span><span><div class="row-title" title="${esc(r.name)}">${esc(title)}</div><div class="row-meta"><span>${r.width && r.height ? `${r.width} × ${r.height}` : "无画面信息"}</span>${r.duplicate_count > 1 ? "<span>· 同源副本</span>" : ""}</div><div class="row-bottom">${badge(status)}<span class="row-note">${esc(note)}</span></div></span></button>`;
+          return `<button class="video-row ${state.selected === r.source_id ? "selected" : ""}" data-id="${esc(r.source_id)}" aria-label="${esc(title)}，${esc(outcomeLabel(outcome))}" aria-pressed="${state.selected === r.source_id}"><span class="thumb">${icon("film")}${r.has_evidence ? `<img src="${evidenceUrl(r.source_id)}" loading="lazy" alt="">` : ""}<span class="thumb-time">${time(r.duration_s)}</span></span><span><div class="row-title" title="${esc(r.name)}">${esc(title)}</div><div class="row-meta"><span>${r.width && r.height ? `${r.width} × ${r.height}` : "无画面信息"}</span>${r.duplicate_count > 1 ? "<span>· 同源副本</span>" : ""}</div><div class="row-bottom">${outcomeBadge(outcome)}<span class="row-note">${esc(note)}</span></div></span></button>`;
         })
         .join("")
     : `<div class="empty-list">${icon("search")}没有符合条件的视频<br><button class="button" id="clear-filter">清除筛选</button></div>`;
@@ -583,11 +593,12 @@ function renderDecision() {
     r = d.report,
     outcome = r.routes[state.route],
     machine = d.machine_routes[state.route];
+  const aiDeferred = outcome.review?.review_kind === "ai" && outcome.review.decision === "review";
   $("route-badges").innerHTML = Object.keys(routes)
-    .map((route) => badge(r.routes[route].decision, `${routes[route]} · `))
+    .map((route) => outcomeBadge(r.routes[route], `${routes[route]} · `))
     .join("");
   $("review-summary").innerHTML =
-    `当前用途 <b>${routes[state.route]}</b><br>当前结论 ${badge(outcome.decision)}<br><span>规则判断：${esc(labels[machine.decision])}${outcome.review ? " · 已有人工结论" : ""}</span>`;
+    `当前用途 <b>${routes[state.route]}</b><br>当前结论 ${outcomeBadge(outcome)}<br><span>规则判断：${esc(labels[machine.decision])}${outcome.review ? ` · 已有${reviewLabel(outcome.review)}结论` : ""}</span>${outcome.review ? `<p>${aiDeferred ? "AI 质检待人工复核 · " : ""}${reviewLabel(outcome.review)}依据：${esc(outcome.review.evidence)}</p>` : ""}`;
   let stored = "";
   try {
     stored = localStorage.getItem("egopipe-reviewer") || "";
@@ -624,10 +635,10 @@ function renderDecision() {
     ? history
         .map(
           (h) =>
-            `<div class="history-item"><div><b>${esc(h.reviewer)}</b>${badge(h.decision)}</div><small>${date(h.reviewed_at)}</small><p>${esc(h.evidence)}</p><small>${h.report_id === r.report_id ? "当前源与规则" : "历史版本记录"} · ${esc(h.rules_revision)}</small></div>`,
+            `<div class="history-item"><div><b>${esc(h.reviewer)}</b>${outcomeBadge({decision: h.decision, review: h})}</div><small>${reviewLabel(h)} · ${date(h.reviewed_at)}</small><p>${esc(h.evidence)}</p><small>${h.report_id === r.report_id ? "当前源与规则" : "历史版本记录"} · ${esc(h.rules_revision)}</small></div>`,
         )
         .join("")
-    : "<p>还没有人工复核记录。</p>";
+    : "<p>还没有质检或复核记录。</p>";
 }
 function renderMetrics() {
   if (!state.detail) return;
@@ -763,6 +774,7 @@ async function saveReview(event) {
         decision,
         reviewer,
         evidence,
+        review_kind: "human",
       }),
     });
     try {

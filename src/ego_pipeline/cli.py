@@ -97,6 +97,7 @@ def _parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="运行/恢复会话清单中的任务")
     run.add_argument("--manifest", required=True)
     run.add_argument("--config")
+    run.add_argument("--precheck-config", help="当前预检配置；设置后只接受并全量核验 handpose 通过清单")
     run.add_argument("--output", required=True)
     report = sub.add_parser("report", help="汇总成本与生产吞吐预测")
     report.add_argument("--run-dir", required=True)
@@ -246,7 +247,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run":
             from .pipeline import run_pipeline
 
-            result = run_pipeline(read_sessions(args.manifest), load_config(args.config), args.output)
+            config = load_config(args.config)
+            if args.precheck_config:
+                from .precheck.admission import read_admitted_sessions
+
+                sessions, _ = read_admitted_sessions(args.manifest, args.precheck_config, output=args.output)
+            else:
+                sessions = read_sessions(args.manifest)
+            result = run_pipeline(sessions, config, args.output)
             print(
                 f"完成：成功 {result['succeeded']}，失败 {result['failed']}，缓存复用 {result['cached_tasks']}"
             )

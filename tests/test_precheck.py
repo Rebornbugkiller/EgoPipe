@@ -183,7 +183,8 @@ def test_report_mode_never_publishes_dispatchable_entries(tmp_path):
         service.verify_admission(candidate, route="caption", config=calibrated("enforce"))
 
 
-def test_review_binds_identity_and_history_and_revokes_old_manifest(tmp_path):
+@pytest.mark.parametrize("review_kind", [None, "human", "ai"])
+def test_review_binds_identity_and_history_and_revokes_old_manifest(tmp_path, review_kind):
     source = video(tmp_path / "input" / "a.mp4")
     output = tmp_path / "out"
     config = settings()
@@ -194,9 +195,16 @@ def test_review_binds_identity_and_history_and_revokes_old_manifest(tmp_path):
     review = {"report_id": report["report_id"], "source_sha256": report["source"]["sha256"],
               "route": "caption", "rules_revision": report["rules_revision"], "decision": "pass",
               "reviewer": "测试员", "evidence": "已核对原片 0–4 秒动作清楚"}
+    if review_kind is not None:
+        review["review_kind"] = review_kind
     reviews = jsonl(tmp_path / "reviews.jsonl", [review])
     service.import_reviews(output, reviews)
-    current, _, _ = snapshot(output)
+    current, updated, _ = snapshot(output)
+    expected_kind = review_kind or "human"
+    assert updated[0]["routes"]["caption"]["review"]["review_kind"] == expected_kind
+    assert updated[0]["routes"]["caption"]["reasons"] == [
+        "ai_review" if expected_kind == "ai" else "manual_review"]
+    assert service.reviews_history(output)[0]["review_kind"] == expected_kind
     entry = service.read_jsonl(current / "accepted.caption.jsonl")[0]
     assert service.verify_admission(entry, route="caption", config=config)
     review["decision"] = "exclude"
@@ -207,7 +215,7 @@ def test_review_binds_identity_and_history_and_revokes_old_manifest(tmp_path):
         service.verify_admission(entry, route="caption", config=config)
     review["route"], review["decision"] = "handpose", "pass"
     jsonl(reviews, [review])
-    with pytest.raises(ValueError, match="不能人工"):
+    with pytest.raises(ValueError, match="不能.*通过"):
         service.import_reviews(output, reviews)
 
 

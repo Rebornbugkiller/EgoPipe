@@ -100,6 +100,7 @@ sample_sources.json
 !/scripts/localize_node_assets.py
 !/scripts/package_release.py
 !/scripts/prepare_node_asset_manifest.py
+!/scripts/prepare_reviewed_hand_qc.py
 !/scripts/rebuild_installed_wheels.py
 !/scripts/render_hand_comparison.py
 !/scripts/run_cluster_pipeline.py
@@ -107,6 +108,9 @@ sample_sources.json
 
 /tests/*
 !/tests/test_precheck.py
+!/tests/test_precheck_admission.py
+!/tests/test_prepare_reviewed_hand_qc.py
+!/tests/test_precheck_reviews.py
 !/tests/test_precheck_web.py
 !/tests/test_hand_qc.py
 !/tests/test_source_prepare_ahead.py

@@ -89,7 +89,18 @@ macOS 受限沙箱可能让 MediaPipe 在 CPU 模式下仍因图形服务不可�
 
 ### 提交前验证契约
 
-两套现有标注调度器本轮没有改造。独立工具提供 `ego_pipeline.precheck.service.verify_admission(entry, route=..., config=...)`，消费方需在付费调用或 GPU 任务提交前调用；配置必须为当前生效配置。也可先用命令核对整份通过清单：
+Python 几何流水线可显式开启预检门禁。使用同一检测环境和本批实际配置，把当前快照的手部通过清单交给 `run`：
+
+```sh
+python -m ego_pipeline run \
+  --manifest /data/precheck/runs/BATCH/accepted.handpose.jsonl \
+  --precheck-config /data/precheck-production.yaml \
+  --config /data/geometry.json --output /data/new-geometry
+```
+
+整份清单核验成功后，才创建会话、索引视频或启动标注。空清单、普通会话、混合批次、待复核、失败、旧快照和源文件变化都会拒绝。输出中的 `precheck-admissions/` 保存每次提交回执，关联原视频哈希、分类来源、质检报告和通过结论。不带 `--precheck-config` 的旧会话入口保持兼容，所以新批次的启动脚本必须显式带上该参数；既有不可变发布包也需确认包含此功能，不能只给旧脚本换一份清单。
+
+独立工具仍提供 `ego_pipeline.precheck.service.verify_admission(entry, route=..., config=...)`，其他消费方需在付费调用或 GPU 任务提交前调用；配置必须为当前生效配置。也可先用命令核对整份通过清单：
 
 ```sh
 python -m ego_pipeline precheck-verify \
@@ -98,6 +109,25 @@ python -m ego_pipeline precheck-verify \
 ```
 
 检查用途、当前批次、规则、检测配方、模型、报告结论，并重算源文件 SHA-256。旧批次清单、report 模式候选、源文件变化、错误用途均拒绝。调用方还应保持输入不可变直至任务读取完成，避免验证后的文件变化。仅生成报告不代表已有生产流水线自动启用了门禁。
+
+新一批从正式目录重新选数时，先保留选数清单、导入批次与筛选条件，再检查完整原视频。规则未校准时继续进入待复核；检测完整且没有媒体异常的素材，可由 AI 检查画面证据和指标，记录为 `review_kind: ai`，异常或拿不准的再交人工。AI 记录要写清实际查看的时间点、通过理由与抽样范围，不能把抽样观看写成全片逐帧视觉检查。人工表单默认记录为 `review_kind: human`，旧记录保持人工类型兼容。两类通过都受同一解码与覆盖条件限制，AI 不能绕过媒体异常。
+
+`mode: enforce` 只发布已通过的记录，不会把未校准规则自动变成通过。AI 可保存 `decision: review`，把具体异常和时间点留给人工；这类记录不会进入通过清单。AI 复核通过和人工复核通过在页面、历史和提交回执里分别标明。同一报告、同一用途已有人工结论时，后续 AI 重检只留历史，不能覆盖人工判断。不要补写不存在的旧质检记录，也不要用旧标注结果反推原片已经合格。
+
+### 把标注产物接回质检工作台
+
+已完整结束的长视频批次，可以从成功提交和提交时的准入回执准备手部质检清单：
+
+```sh
+PYTHONPATH=src python scripts/prepare_reviewed_hand_qc.py \
+  --run-dir /data/new-geometry \
+  --admission-receipt /data/new-geometry/precheck-admissions/ADMISSION_ID.json \
+  --output /data/reviewed-hand-qc-input.jsonl
+python -m ego_pipeline hand-qc \
+  --manifest /data/reviewed-hand-qc-input.jsonl --output /data/hand-qc
+```
+
+工具只导入成功的最终片段，校验任务提交、原片、raw/filtered 标签和时间轴，保留原 `video_id`、片段原始 PTS、内参和相机轨迹。清单同时绑定原视频预检报告、AI 或人工结论及回执哈希。失败片段不导入，部分完成状态明确保留。提交时通过只表示原视频具备送标资格，标注结果仍需单独质检。该工具不会改写标签或把结果当真值。
 
 ## 视频质检工作台
 
@@ -108,6 +138,8 @@ python -m ego_pipeline precheck-web --run-dir /data/precheck --port 8766
 ```
 
 浏览器打开 `http://127.0.0.1:8766`。页面无需 Node.js、打包或外部前端服务，静态资源随 Python 包安装。服务读取当前批次，点击刷新可加载新预检或复核结果。
+
+手部用途可以直接打开 `http://127.0.0.1:8766/?route=handpose#precheck`，无需每次重新切换用途。
 
 左侧“手部标注质检”在同一个工作台内提供已有 handpose 的自动检查、后台任务、批次复核、效果评估和阈值校准。该模块挂载于同源 `/hand-qc/`，共用 **8766 一个服务**，不依赖额外的 8767 进程。窄屏可通过顶部“手部标注质检”按钮进入。视频预检与标注质检分别保存结果和人工记录，切换模块保留预检页面草稿。
 

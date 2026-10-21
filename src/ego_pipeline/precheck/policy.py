@@ -56,9 +56,20 @@ def reviewable(report, route):
             and (route != "handpose" or a.get("hand_status") == "complete"))
 
 
+def review_kind(review):
+    """旧复核记录默认是人工；AI 判断必须显式留下类型。"""
+    kind = review.get("review_kind", "human")
+    if not isinstance(kind, str) or kind not in {"ai", "human"}:
+        raise ValueError("review_kind 必须为 ai 或 human")
+    return kind
+
+
 def apply_reviews(reports, reviews):
     indexed = {r["report_id"]: r for r in reports}
     for review in reviews:
+        kind = review_kind(review)
+        if review["decision"] == "review" and kind != "ai":
+            raise ValueError("只有 AI 质检可以留下待人工复核建议")
         report = indexed.get(review["report_id"])
         if report is None:  # Old source/rule/analysis versions stay in history, never apply to new reports.
             continue
@@ -66,9 +77,24 @@ def apply_reviews(reports, reviews):
         if (report["source"]["sha256"] != review["source_sha256"]
                 or report["rules_revision"] != review["rules_revision"]):
             continue
+        current = report["routes"][route]
+        prior_review = current.get("review")
+        if kind == "ai" and prior_review and review_kind(prior_review) == "human":
+            # AI 重检仍留在历史；已经作出的人工结论只由后续人工更新。
+            continue
         if review["decision"] == "pass" and not reviewable(report, route):
             continue
-        report["routes"][route] = {**decision(review["decision"], "manual_review"), "review": review}
+        if kind == "ai" and review["decision"] == "review":
+            if current["decision"] in {"error", "exclude"}:
+                report["routes"][route] = {
+                    **current, "reasons": list(dict.fromkeys([*current["reasons"], "ai_review"])),
+                    "review": {**review, "review_kind": kind},
+                }
+                continue
+        report["routes"][route] = {
+            **decision(review["decision"], "ai_review" if kind == "ai" else "manual_review"),
+            "review": {**review, "review_kind": kind},
+        }
 
 
 def deduplicate(reports):
