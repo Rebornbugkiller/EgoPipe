@@ -2,7 +2,7 @@ import * as THREE from './vendor/three.module.js';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {
   BONES, finitePoint, finiteRotation, add, distance, centeredHand,
-  axisSegments, frustumSegments, transform, trajectorySegments, unitLabel, perspectiveFit,
+  axisSegments, frustumSegments, transform, trajectorySegments, unitLabel, perspectiveFit, handExtent, handSlotLayout,
 } from './scene_math.js';
 
 const COLORS = {left: '#46b5ff', right: '#ff786c', camera: '#f2f6fa', between: '#ffcf68', axes: ['#ff7773', '#78db95', '#72adff']};
@@ -20,15 +20,41 @@ function removeObjects(group) {
   }
 }
 
-function lineObject(segments, color, dashed = false, size = 1) {
-  const good = segments.filter((segment) => segment?.length === 2 && segment.every(finitePoint));
-  const geometry = new THREE.BufferGeometry().setFromPoints(good.flat().map(v3));
+function lineObject(color, dashed = false, size = 1) {
+  const geometry = new THREE.BufferGeometry();
   const material = dashed
     ? new THREE.LineDashedMaterial({color, dashSize: size * 0.035, gapSize: size * 0.022})
     : new THREE.LineBasicMaterial({color});
   const object = new THREE.LineSegments(geometry, material);
-  if (dashed) object.computeLineDistances();
+  object.frustumCulled = false;
   return object;
+}
+
+// Keep the GPU buffers while a video is playing. Only a larger frame/window needs new buffers.
+function updatePositions(object, points, dashed = false) {
+  const geometry = object.geometry;
+  let position = geometry.getAttribute('position');
+  if (!position || position.count < points.length) {
+    if (position) geometry.dispose();
+    const capacity = Math.max(2, 2 ** Math.ceil(Math.log2(Math.max(points.length, 1))));
+    position = new THREE.BufferAttribute(new Float32Array(capacity * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('position', position);
+    if (dashed) geometry.setAttribute('lineDistance',
+      new THREE.BufferAttribute(new Float32Array(capacity), 1).setUsage(THREE.DynamicDrawUsage));
+  }
+  for (let i = 0; i < points.length; i++) position.setXYZ(i, ...points[i]);
+  position.needsUpdate = true;
+  geometry.setDrawRange(0, points.length);
+  if (dashed) {
+    const distances = geometry.getAttribute('lineDistance');
+    let length = 0;
+    for (let i = 0; i < points.length; i += 2) {
+      distances.setX(i, length);
+      length += distance(points[i], points[i + 1]);
+      distances.setX(i + 1, length);
+    }
+    distances.needsUpdate = true;
+  }
 }
 
 function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}) {
@@ -51,7 +77,9 @@ function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}
   controls.minDistance = 0.005;
   const content = new THREE.Group(), environment = new THREE.Group();
   scene.add(environment, content);
-  let labels = [], frameId = null, disposed = false, fitted = false;
+  let labels = [], labelCount = 0, frameId = null, disposed = false, fitted = false;
+  const objectPools = new Map();
+  let gridKey = null;
   let bounds = new THREE.Box3(), initial = null;
   const badge = document.createElement('div');
   badge.style.cssText = 'position:absolute;left:10px;top:8px;right:10px;font:12px/1.6 system-ui;color:#b9cddd;pointer-events:none;z-index:1;';
@@ -65,7 +93,7 @@ function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}
     renderer.render(scene, camera);
     const width = renderer.domElement.clientWidth, height = renderer.domElement.clientHeight;
     camera.updateMatrixWorld();
-    for (const label of labels) {
+    for (const label of labels.slice(0, labelCount)) {
       const projected = v3(label.position).project(camera);
       const visible = projected.z >= -1 && projected.z <= 1 && Math.abs(projected.x) < 1 && Math.abs(projected.y) < 1;
       label.element.hidden = !visible;
@@ -87,29 +115,71 @@ function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}
   resize();
 
   function label(text, position, color = '#dce8f2') {
-    const element = document.createElement('span');
-    element.textContent = text;
-    element.style.cssText = `position:absolute;transform:translate(-50%,-100%);padding:2px 5px;border-radius:4px;background:#101b25d9;color:${color};white-space:nowrap;font:11px/1.5 ui-monospace,monospace;pointer-events:none;`;
-    container.append(element);
-    labels.push({element, position});
+    let item = labels[labelCount++];
+    if (!item) {
+      const element = document.createElement('span');
+      element.style.cssText = 'position:absolute;transform:translate(-50%,-100%);padding:2px 5px;border-radius:4px;background:#101b25d9;white-space:nowrap;font:11px/1.5 ui-monospace,monospace;pointer-events:none;';
+      container.append(element);
+      item = {element};
+      labels.push(item);
+    }
+    if (item.element.textContent !== text) item.element.textContent = text;
+    if (item.color !== color) { item.element.style.color = color; item.color = color; }
+    item.position = position;
+    item.element.hidden = false;
   }
-  function clearContent() {
-    removeObjects(content);
-    for (const label of labels) label.element.remove();
-    labels = [];
+  function clearContent(release = false) {
+    if (release) {
+      removeObjects(content);
+      objectPools.clear();
+      for (const label of labels) label.element.remove();
+      labels = [];
+    } else {
+      for (const pool of objectPools.values()) {
+        pool.used = 0;
+        for (const entry of pool.entries) entry.object.visible = false;
+      }
+      for (const label of labels) label.element.hidden = true;
+    }
+    labelCount = 0;
     bounds.makeEmpty();
     message.textContent = '';
   }
+  function pooledObject(key, create) {
+    let pool = objectPools.get(key);
+    if (!pool) { pool = {entries: [], used: 0}; objectPools.set(key, pool); }
+    let entry = pool.entries[pool.used++];
+    if (!entry) {
+      entry = {object: create(), source: null};
+      pool.entries.push(entry);
+      content.add(entry.object);
+    }
+    entry.object.visible = true;
+    return entry;
+  }
   function lines(segments, color, dashed = false, scale = 1) {
-    content.add(lineObject(segments, color, dashed, scale));
+    const entry = pooledObject(`lines:${color}:${dashed}`, () => lineObject(color, dashed, scale));
+    if (entry.source !== segments) {
+      const good = segments.filter((segment) => segment?.length === 2 && segment.every(finitePoint));
+      updatePositions(entry.object, good.flat(), dashed);
+      entry.source = segments;
+    }
+    if (dashed) {
+      entry.object.material.dashSize = scale * .035;
+      entry.object.material.gapSize = scale * .022;
+    }
     for (const point of segments.flat()) if (finitePoint(point)) bounds.expandByPoint(v3(point));
   }
   function points(items, color) {
     const good = items.filter(finitePoint);
     if (!good.length) return;
-    const object = new THREE.Points(new THREE.BufferGeometry().setFromPoints(good.map(v3)),
-      new THREE.PointsMaterial({color, size: 4, sizeAttenuation: false}));
-    content.add(object);
+    const entry = pooledObject(`points:${color}`, () => {
+      const object = new THREE.Points(new THREE.BufferGeometry(),
+        new THREE.PointsMaterial({color, size: 4, sizeAttenuation: false}));
+      object.frustumCulled = false;
+      return object;
+    });
+    updatePositions(entry.object, good);
     good.forEach((p) => bounds.expandByPoint(v3(p)));
   }
   function axes(position, rotation, size) {
@@ -119,14 +189,23 @@ function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}
     });
   }
   function grid(size, unit) {
-    removeObjects(environment);
     const step = 10 ** Math.floor(Math.log10(Math.max(size, 1e-5))) / 2;
+    if (gridKey === step) {
+      const text = `${unit} · 网格 ${Number(step.toPrecision(3))} · XYZ 右/下/前`;
+      if (badge.textContent !== text) badge.textContent = text;
+      return;
+    }
+    removeObjects(environment);
+    gridKey = step;
     const divisions = 10, gridSize = step * divisions;
     const object = new THREE.GridHelper(gridSize, divisions, '#496276', '#263b4d');
     object.material.transparent = true;
     object.material.opacity = 0.55;
     environment.add(object);
     badge.textContent = `${unit} · 网格 ${Number(step.toPrecision(3))} · XYZ 右/下/前`;
+  }
+  function includeBounds(points) {
+    for (const point of points) if (finitePoint(point)) bounds.expandByPoint(v3(point));
   }
   function fit(force = false) {
     if ((fitted && !force) || bounds.isEmpty()) return;
@@ -145,18 +224,18 @@ function createViewport(container, {direction = [0, -0.05, -1], fill = .76} = {}
     fitted = true;
   }
   return {
-    clearContent, lines, points, axes, label, grid, fit, schedule,
+    clearContent, lines, points, axes, label, grid, fit, includeBounds, schedule,
     setMessage(text) { message.textContent = text; },
     reset() {
       if (initial) { camera.position.copy(initial.position); controls.target.copy(initial.target); controls.update(); }
       else fit(true);
       schedule();
     },
-    clear() { clearContent(); removeObjects(environment); badge.textContent = ''; fitted = false; initial = null; schedule(); },
+    clear() { clearContent(true); removeObjects(environment); gridKey = null; badge.textContent = ''; fitted = false; initial = null; schedule(); },
     dispose() {
       disposed = true;
       if (frameId !== null) cancelAnimationFrame(frameId);
-      observer.disconnect(); controls.dispose(); clearContent(); removeObjects(environment);
+      observer.disconnect(); controls.dispose(); clearContent(true); removeObjects(environment);
       renderer.dispose(); renderer.forceContextLoss(); renderer.domElement.remove(); badge.remove(); message.remove();
     },
   };
@@ -205,7 +284,7 @@ export function createGeometryViews({handContainer, sceneContainer, onStatus = (
     return {available: false, update() {}, setMode() {}, setOptions() {}, reset() {}, clear() {}, dispose() {}};
   }
   let mode = 'camera', frame = null, metadata = {}, lastSegment = null;
-  let trajectoryCache = null;
+  let trajectoryCache = null, handWindowCache = null, handLayoutSize = 0;
   const options = {skeleton: true, axes: true, trajectory: true, distances: true, variant: 'exported'};
 
   function pathsFor(segment, maxGap) {
@@ -220,7 +299,7 @@ export function createGeometryViews({handContainer, sceneContainer, onStatus = (
   function redraw() {
     hands.clearContent(); scene.clearContent();
     if (!frame?.geometry) {
-      hands.setMessage('该批次未包含 3D 关节'); scene.setMessage('该批次未包含相机位姿与测距');
+      hands.setMessage('当前时刻没有可显示的 3D 关节'); scene.setMessage('当前时刻没有可显示的相机位姿与测距');
       hands.schedule(); scene.schedule(); return;
     }
     const base = frame.geometry, raw = options.variant === 'raw';
@@ -230,9 +309,17 @@ export function createGeometryViews({handContainer, sceneContainer, onStatus = (
     const valid = raw ? g?.valid : frame.hands?.map((h) => h.valid);
     const inferred = raw ? g?.inferred : frame.hands?.map((h) => h.inferred);
     const joints = g?.joints_camera;
-    const extents = (joints || []).flatMap((points) => centeredHand(points) || []).map((p) => Math.hypot(...p));
-    const handSize = Math.max(...extents, 0.06);
+    if (!handWindowCache || handWindowCache.frames !== metadata.frames || handWindowCache.variant !== options.variant) {
+      let extent = 0;
+      for (const row of metadata.frames || []) extent = Math.max(extent, handExtent(row, options.variant));
+      handWindowCache = {frames: metadata.frames, variant: options.variant, extent};
+    }
+    const layout = handSlotLayout(Math.max(handWindowCache.extent, handExtent(frame, options.variant)), handLayoutSize);
+    handLayoutSize = layout.size;
+    const handSize = layout.size;
     hands.grid(handSize, `${unitLabel(scale)} · 腕部居中，仅比较手形`);
+    // Bounds only: no fake hand or invisible geometry is added to the scene.
+    hands.includeBounds(layout.bounds);
     if (!g) hands.setMessage('此来源未提供原始对照版本');
     let drawn = 0;
     for (let h = 0; h < 2; h++) {
@@ -245,7 +332,7 @@ export function createGeometryViews({handContainer, sceneContainer, onStatus = (
       drawn++;
     }
     if (!drawn && g) hands.setMessage('当前帧没有有效手部标注');
-    hands.fit(); hands.schedule();
+    hands.fit(layout.grows); hands.schedule();
 
     const c = base.camera;
     const worldMode = mode !== 'camera';
@@ -314,11 +401,11 @@ export function createGeometryViews({handContainer, sceneContainer, onStatus = (
     setOptions(next = {}) {
       const variantChanged = next.variant && next.variant !== options.variant;
       for (const key of Object.keys(options)) if (key in next) options[key] = next[key];
-      if (variantChanged) { hands.clear(); scene.clear(); lastSegment = null; }
+      if (variantChanged) { hands.clear(); scene.clear(); lastSegment = null; handLayoutSize = 0; handWindowCache = null; }
       redraw();
     },
     reset() { hands.fit(true); scene.fit(true); hands.reset(); scene.reset(); },
-    clear() { frame = null; metadata = {}; lastSegment = null; trajectoryCache = null; hands.clear(); scene.clear(); },
+    clear() { frame = null; metadata = {}; lastSegment = null; trajectoryCache = null; handWindowCache = null; handLayoutSize = 0; hands.clear(); scene.clear(); },
     dispose() { hands.dispose(); scene.dispose(); },
   };
 }

@@ -40,6 +40,28 @@ export function centeredHand(points, offset = [0, 0, 0]) {
   return points.map((point) => add(subtract(point, points[0]), offset));
 }
 
+/** Actual wrist-centred extent; invalid hands never contribute invented points. */
+export function handExtent(frame, variant = 'exported') {
+  const g = variant === 'raw' ? frame?.geometry?.raw : frame?.geometry;
+  const valid = variant === 'raw' ? g?.valid : frame?.hands?.map(hand => hand.valid);
+  let extent = 0;
+  for (let h = 0; h < 2; h++) {
+    if (!valid?.[h]) continue;
+    const points = centeredHand(g?.joints_camera?.[h]);
+    if (points) for (const point of points) extent = Math.max(extent, Math.hypot(...point));
+  }
+  return extent;
+}
+
+/** Reserve both hand slots in camera bounds, even when only one is observed. */
+export function handSlotLayout(observedSize, previousSize = 0) {
+  const measured = Number.isFinite(observedSize) && observedSize > .06 ? observedSize : .06;
+  const previous = Number.isFinite(previousSize) && previousSize > 0 ? previousSize : 0;
+  const grows = previous > 0 && measured > previous * 1.25;
+  const size = !previous || grows ? measured : previous;
+  return {size, grows, bounds: [[-2.1 * size, -size, -size], [2.1 * size, size, size]]};
+}
+
 export function axisSegments(position, rotation, size) {
   if (!finitePoint(position) || !finiteRotation(rotation)) return [];
   return [0, 1, 2].map((axis) => [position, transform(rotation, position, [0, 1, 2].map((j) => j === axis ? size : 0))]);

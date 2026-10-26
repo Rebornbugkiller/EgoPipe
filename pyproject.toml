@@ -15,7 +15,7 @@ ray = ["ray[data,default]>=2.40,<3"]
 dev = ["pytest>=8", "ruff>=0.11"]
 review = ["Pillow>=10"]
 hand-qc = ["Pillow>=10", "opencv-contrib-python>=4.11,<5"]
-precheck = ["Pillow>=10", "opencv-contrib-python>=4.11,<5", "mediapipe>=0.10.35,<0.11"]
+precheck = ["Pillow>=10"]
 
 [project.scripts]
 ego-pipeline = "ego_pipeline.cli:main"

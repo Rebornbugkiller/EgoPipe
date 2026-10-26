@@ -110,9 +110,12 @@ sample_sources.json
 !/tests/test_precheck.py
 !/tests/test_precheck_admission.py
 !/tests/test_prepare_reviewed_hand_qc.py
-!/tests/test_precheck_reviews.py
 !/tests/test_precheck_web.py
+!/tests/test_precheck_caption_index.py
 !/tests/test_hand_qc.py
+!/tests/test_hand_qc_active.py
+!/tests/test_hand_qc_preview.py
+!/tests/test_hand_qc_preview_web.py
 !/tests/test_source_prepare_ahead.py
 !/tests/test_audit_localized_environment.py
 !/tests/test_backends.py
@@ -178,7 +181,6 @@ sample_sources.json
 !/tests/test_hand_qc_geometry.py
 !/tests/test_hand_qc_geometry_web.py
 !/tests/test_hand_qc_scene.py
-!/tests/test_hand_qc_dashboard.py
 
 # Independent caption annotation, deployment and review.
 !/configs/caption-cosmos.yaml
@@ -189,6 +191,8 @@ sample_sources.json
 !/tests/test_caption_backend.py
 !/tests/test_caption_service.py
 !/tests/test_caption_web.py
+!/tests/test_caption_playback_ui.py
+!/tests/test_caption_playback.py
 !/tests/test_workbench_shell.py
 !/tests/test_caption_evaluation.py
 !/tests/test_caption_deploy.py
@@ -207,3 +211,33 @@ sample_sources.json
 !/scripts/measure_geometry_jitter.py
 !/tests/test_temporal_metrics.py
 !/tests/test_hand_temporal_gt_eval.py
+
+# Technical media admission, raw measurements and explicit dispatch.
+!/configs/precheck-v2.yaml
+!/tests/test_precheck_observations.py
+!/tests/test_precheck_interval_admission.py
+!/tests/test_precheck_dispatch.py
+!/tests/test_precheck_cost.py
+!/tests/test_precheck_dispatch_web.py
+!/tests/test_ray_temp_dir.py
+!/scripts/run_precheck_batch.py
+!/tests/test_run_precheck_batch.py
+!/tests/test_precheck_parent_death.py
+
+# Complete metric storage and explicit user selection.
+!/tests/test_quality_metric_selection.py
+!/docs/metric-selection.md
+!/tests/test_hand_qc_storage.py
+!/tests/test_hand_qc_ui.py
+
+!/tests/test_hand_qc_workbench_ui.py
+
+# Resumable full-catalog execution and committed annotation quantification.
+!/scripts/run_catalog_batch.py
+!/scripts/run_catalog_hand_qc.py
+!/tests/test_run_catalog_batch.py
+!/tests/test_run_catalog_hand_qc.py
+
+# Playback synchronization and bounded metric transport.
+!/tests/test_hand_qc_playback_buffering.py
+!/tests/test_hand_qc_playback_performance.py

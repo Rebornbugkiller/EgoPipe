@@ -1,6 +1,6 @@
 # EgoPipe
 
-EgoPipe 把第一视角视频处理成逐帧 57D 几何标注、带时间段的英文动作描述、质量报告和可回放页面。几何与 Caption 可以独立运行，已完成任务能复用，失败任务能有限重试。
+EgoPipe 把第一视角视频处理成逐帧 57D 几何标注、带时间段的英文动作描述、完整量化指标、条件选数清单和可回放页面。几何与 Caption 可以独立运行，已完成任务能复用，失败任务能有限重试。
 
 这是一个可运行的 v0.1 工程基线。真实模型、权重和视频数据需要由部署环境提供，仓库不包含私有数据或模型文件。精度、长视频稳定性和大规模吞吐需要在目标环境单独验收。
 
@@ -42,15 +42,15 @@ python3 -m venv .venv
 - [57D 与坐标约定](docs/geometry.md)
 - [手部时序处理](docs/hand-temporal.md)
 - [英文动作 Caption 标注](docs/caption.md)：独立模型服务、可恢复窗口、原始时间轴、工作台复核与两模型对照。
-- [Handpose 标注自动质检与人工复核](docs/hand-qc.md)：`hand-qc` 检查已有标注，统一的 `precheck-web` 工作台内提供“手部标注质检”（任务、进度、复核与评估），`hand-qc-web` 作为兼容命令也打开同一工作台；`hand-qc-evaluate` 支持命令行评估。
+- [手姿与相机标注后完整量化](docs/hand-qc.md)：逐帧关节/骨段数值、原视频与3D回放、Parquet存储；不预设质量等级或训练mask。
 - [模型与依赖许可](docs/licenses.md)
 - [模型接入](docs/models.md)
 - [常驻模型服务](docs/resident-model-services.md)
 - [流式执行](docs/streaming-execution.md)
 - [长视频虚拟切片与调度](docs/long-video.md)
-- [原始视频独立预检与准入清单](docs/precheck.md)
+- [原始视频技术检查与量化](docs/precheck.md)
 - [已分类原始数据入口](docs/source-catalog.md)：将已有分类和去重清单存成本机索引，按分类、时长导出预检或标注输入。
-- [视频质检工作台与人工复核](docs/precheck.md#视频质检工作台)：`ego-pipeline precheck-web --run-dir /data/precheck`，看视频、证据和分用途结论，保存人工判定。
+- [量化工作台与条件选数](docs/metric-selection.md)：`ego-pipeline precheck-web --run-dir /data/raw-metrics --hand-qc-dir /data/hand-metrics`，在`/metrics`选择固定批次并导出视频/帧/区间清单。
 - [本地标注回放](docs/review.md)
 - [固定版本部署与启动](deploy/README.md)
 

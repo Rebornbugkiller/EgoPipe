@@ -10,9 +10,9 @@ import pytest
 from ego_pipeline.contracts import Task, digest, file_digest
 from ego_pipeline.geometry import CameraTrack, HandTrack, load_hand_track, save_camera_track, save_hand_track
 from ego_pipeline.hand_qc.service import collect
-from ego_pipeline.precheck import admission, service
-from ego_pipeline.precheck.policy import evaluate_policy
-from ego_pipeline.precheck.settings import validate_settings
+from ego_pipeline.precheck import admission, output, service
+from ego_pipeline.precheck.intervals import summarize
+from ego_pipeline.precheck.settings import policy_key, validate_settings
 from ego_pipeline.store import TaskStore, write_json
 from ego_pipeline.video_segments import segment_index
 
@@ -22,37 +22,56 @@ prepare_module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prepare_module)
 
 
-def build_batch(tmp_path):
+def build_batch(tmp_path, *, interval_mode=True, technical_subintervals=False):
     video = tmp_path / "synthetic-source.mp4"
     video.write_bytes(b"synthetic test source; never decoded or sent to a model")
     sid, source_sha = "original-video-id", file_digest(video)
-    config = validate_settings({"mode": "enforce", "rules": {
-        "revision": "synthetic-test-only", "calibrated": True,
-        "handpose": {"hand_usable_ratio": {"min": .5}}}})
+    config = validate_settings({"schema_version": "ego.precheck.v2", "mode": "enforce",
+                               "admission_policy": "technical_only"})
     config_path = tmp_path / "precheck-config.json"
     write_json(config_path, config)
     source = {"source_id": sid, "video_path": str(video), "sha256": source_sha,
               "provenance": {"catalog_import_id": "a" * 64,
-                             "metadata": {"level1": "test-category", "level2": "test-action"}}}
-    analysis = {"status": "complete", "hand_status": "complete", "media_invalid": False,
-                "coverage": {"decode": "full"}, "metadata": {"duration_s": 1},
-                "metrics": {"duration_s": 1, "hand_usable_ratio": .8}}
-    report = {"source": source, "analysis": analysis, "analysis_dir": str(tmp_path),
+                             "metadata": {"video_id": sid, "level1": "test-category", "level2": "test-action"}}}
+    times, video_end = [10., 10.04, 10.11, 10.18], 10.24
+    analysis = {"status": "complete", "media_invalid": False, "issues": [],
+                "coverage": {"decode": "full"},
+                "metadata": {"start_s": 10., "end_s": video_end, "frame_count": 4,
+                             "duration_s": .24, "last_frame_duration_s": .06},
+                "metrics": {}, "frame_timeline_path": "timeline.jsonl"}
+    (tmp_path / "timeline.jsonl").write_text("".join(json.dumps({
+        "timestamp_s": t, "frame_index": i, "pts": round(t * 100), "time_base": "1/100",
+        "duration_s": (times[i+1] if i+1<len(times) else video_end)-t, "status": "valid"})+"\n"
+        for i, t in enumerate(times)))
+    write_json(tmp_path / "analysis.json", analysis)
+    ranges = [(0, 4)] if technical_subintervals else [(0, 2), (2, 4)]
+    rows = [{"interval_id": f"interval-{number}", "start_s": times[lo],
+             "end_s": times[hi] if hi < len(times) else video_end, "source_frame_range": [lo, hi],
+             "decision": "pass", "reasons": ["technical_checks_passed"], "admission_basis": "technical",
+             "validation_status": "engineering_only"}
+            for number, (lo, hi) in enumerate(ranges)]
+    report = {"schema_version": "ego.precheck.v2", "admission_policy": "technical_only",
+              "source": source, "analysis": analysis, "analysis_dir": str(tmp_path),
               "analysis_key": digest({"source_sha256": source_sha, "recipe": service.analysis_identity(config)}),
-              "policy_key": digest(config["rules"]), "report_id": "b" * 64,
-              "rules_revision": config["rules"]["revision"], "routes": evaluate_policy(analysis, config["rules"])}
+              "technical_key": digest({"source_sha256": source_sha, "recipe": service.technical_identity(config)}),
+              "policy_key": policy_key(config), "report_id": "b" * 64,
+              "rules_revision": config["technical_revision"],
+              "routes": {route: summarize(copy.deepcopy(rows)) for route in ("handpose", "caption")}}
     precheck_root = tmp_path / "precheck"
-    precheck_root.mkdir()
-    service.finish_batch(precheck_root, [report], config, {})
-    service.import_review_records(precheck_root, [{
-        "review_kind": "ai", "reviewer": "synthetic-test-reviewer", "route": "handpose", "decision": "pass",
-        "evidence": "Synthetic fixture with full decode coverage; not real video acceptance.",
-        "report_id": report["report_id"], "source_sha256": source_sha,
-        "rules_revision": config["rules"]["revision"]}])
-    snapshot, _, _ = service.load_snapshot(precheck_root)
-    _, receipt = admission.read_admitted_sessions(snapshot / "accepted.handpose.jsonl", config_path)
+    snapshot = precheck_root / "runs" / "technical-batch"
+    output.publish(snapshot, [report], config, {})
+    write_json(precheck_root / "latest.json", {"snapshot": str(snapshot)})
+    manifest = snapshot / "accepted.handpose.jsonl"
+    if technical_subintervals:
+        parent = service.read_jsonl(manifest)[0]
+        stored = json.loads((snapshot / "reports" / (sid + ".json")).read_text())
+        children = [output.derived_admission_record(parent, stored, *frames) for frames in ((0, 1), (2, 4))]
+        manifest = tmp_path / "dispatched-subintervals.jsonl"
+        output.write_jsonl(manifest, children)
+    admitted_sessions, receipt = admission.read_admitted_sessions(manifest, config_path)
     receipt_path = tmp_path / "admission.json"
     write_json(receipt_path, receipt)
+    interval_mode = True
     run = tmp_path / "geometry"
     run.mkdir()
     store = TaskStore(run)
@@ -78,6 +97,8 @@ def build_batch(tmp_path):
         return result["artifacts"][name]["path"]
 
     session = {"session_id": sid, "video_path": str(video), "tags": ["test-category", "test-action"]}
+    if interval_mode:
+        session["allowed_intervals"] = admitted_sessions[0].allowed_intervals
     fingerprints = {"video_path": source_sha}
     source_index = {"video_path": str(video), "timestamps_s": [10., 10.04, 10.11, 10.18], "frame_count": 4,
                     "start_s": 10., "end_s": 10.24, "duration_s": .24, "width": 640, "height": 360}
@@ -88,7 +109,7 @@ def build_batch(tmp_path):
                             {"backend": "synthetic-test-only"}, {"index": source_task.key})
     calibration_result = commit(calibration_task, {"calibration": calibration})
     clips, sessions = [], {}
-    for number, (start, end) in enumerate(((0, 2), (2, 4))):
+    for number, (start, end) in enumerate(((0, 1), (2, 4)) if technical_subintervals else ((0, 2), (2, 4))):
         cid = f"clip-{number}"
         clip = {"clip_id": cid, "source_id": sid, "segment_id": f"segment_{number:06d}",
                 "frame_start": start, "frame_end": end, "source_frame_range": [start, end],
@@ -98,6 +119,9 @@ def build_batch(tmp_path):
                 "coordinate_scope": "independent_clip", "coordinate_segment_id": cid,
                 "parent_clip_id": None, "cut_reason": "duration"}
         clip["duration_s"] = clip["end_s"] - clip["start_s"]
+        if interval_mode:
+            clip["admission_interval"] = session["allowed_intervals"][number]
+            clip["cut_reason"] = "precheck_interval"
         clips.append(clip)
         clip_session = {**session, "session_id": cid, "clip": clip}
         index = segment_index(source_index, clip)
@@ -141,7 +165,8 @@ def build_batch(tmp_path):
         export_result = commit(export_task, {"hands": hands, "hands_raw": hands, "provenance": provenance})
         sessions[cid] = {**export_result, "clip": clip, "session_id": cid, "stage": "export"}
     write_json(run / "source-plans" / (sid + ".json"), {"source_id": sid, "fingerprints": fingerprints,
-               "source_index_path": path(source_result, "index"), "segments": clips})
+               "source_index_path": path(source_result, "index"), "segments": clips,
+               **({"allowed_intervals": session["allowed_intervals"]} if interval_mode else {})})
     summary = {"run_id": "test-run", "scheduler": "long_video", "termination_reason": "completed",
                "started_at": receipt["verified_at"] + 1, "finished_at": receipt["verified_at"] + 2,
                "config": {"task_store_root": None}, "sessions": sessions,
@@ -164,6 +189,41 @@ def save_summary(batch):
     write_json(batch["run"] / "latest-run.json", batch["summary"])
 
 
+
+
+def test_technical_subinterval_results_import_into_post_annotation_qc(tmp_path):
+    batch = build_batch(tmp_path, interval_mode=True, technical_subintervals=True)
+    assert run_prepare(batch)["clips"] == 2
+    rows = collect(batch["output"])
+    assert [row["clip"]["source_frame_range"] for row in rows] == [[0, 1], [2, 4]]
+    assert all(row["precheck_admission"]["admission_basis"] == "technical" for row in rows)
+    assert all(row["annotation_import"]["annotation_quality_accepted"] is False for row in rows)
+
+
+@pytest.mark.parametrize("problem", ["parent", "boundary", "evidence"])
+def test_technical_subinterval_post_qc_rejects_changed_authorization(tmp_path, problem):
+    batch = build_batch(tmp_path, interval_mode=True, technical_subintervals=True)
+    receipt = json.loads(batch["receipt"].read_text())
+    manifest = Path(receipt["manifest"])
+    entries = service.read_jsonl(manifest)
+    if problem == "evidence":
+        report = json.loads(Path(entries[0]["report_path"]).read_text())
+        (Path(report["analysis_dir"]) / report["analysis"]["frame_timeline_path"]).write_text("changed")
+    else:
+        key = "admission_parent" if problem == "parent" else "start_s"
+        changed = {**entries[0][key], "end_s": 11.} if problem == "parent" else 10.01
+        entries[0][key] = changed
+        receipt["records"][0][key] = changed
+        manifest.write_text("".join(json.dumps(row) + "\n" for row in entries))
+        receipt["manifest_sha256"] = file_digest(manifest)
+        write_json(batch["receipt"], receipt)
+    with pytest.raises(ValueError):
+        run_prepare(batch)
+    assert not batch["output"].exists()
+
+
+
+
 def test_real_receipt_and_committed_leaves_keep_original_identity_pts_and_review(batch):
     before = {p: file_digest(p) for p in batch["run"].rglob("*.npz")}
     result = run_prepare(batch)
@@ -174,8 +234,7 @@ def test_real_receipt_and_committed_leaves_keep_original_identity_pts_and_review
     assert all(r["video_path"] == str(batch["source"]) for r in rows)
     assert all(r["clip"]["coordinate_scope"] == "independent_clip" for r in rows)
     assert all(r["precheck_admission"]["receipt_sha256"] == file_digest(batch["receipt"]) for r in rows)
-    assert all(r["precheck_admission"]["review_kind"] == "ai" for r in rows)
-    assert all(r["precheck_admission"]["quality_decision"]["review"]["evidence"] for r in rows)
+    assert all(r["precheck_admission"]["admission_basis"] == "technical" for r in rows)
     assert all(r["annotation_import"]["annotation_quality_accepted"] is False for r in rows)
     assert all(r["category"] == ["test-category", "test-action"] for r in rows)
     assert before == {p: file_digest(p) for p in before}
@@ -195,21 +254,6 @@ def test_failed_leaf_and_superseded_parent_are_not_imported_and_partial_is_expli
     assert row["annotation_import"]["source_complete"] is False
 
 
-def test_historical_submission_receipt_survives_later_review_publication(batch):
-    receipt = json.loads(batch["receipt"].read_text())
-    record = receipt["records"][0]
-    root = Path(record["snapshot"]).parent.parent
-    service.import_review_records(root, [{"review_kind": "human", "reviewer": "later-reviewer",
-        "route": "handpose", "decision": "exclude", "report_id": record["report_id"],
-        "source_sha256": record["source_sha256"], "rules_revision": record["rules_revision"],
-        "evidence": "Later exclusion retained separately from the historical GPU submission."}])
-    current, _, _ = service.load_snapshot(root)
-    assert str(current) != record["snapshot"]
-    run_prepare(batch)
-    proof = collect(batch["output"])[0]["precheck_admission"]
-    assert proof["snapshot"] == record["snapshot"]
-    assert proof["quality_decision_scope"] == "at_submission"
-    assert proof["current_review_status"] == "not_checked"
 
 
 def test_missing_source_interval_cannot_be_labelled_complete(batch):
@@ -219,7 +263,7 @@ def test_missing_source_interval_cannot_be_labelled_complete(batch):
     write_json(plan_path, plan)
     batch["summary"]["sources"][batch["sid"]]["clip_ids"] = ["clip-0"]
     save_summary(batch)
-    with pytest.raises(ValueError, match="未完整覆盖"):
+    with pytest.raises(ValueError, match="未完整覆盖|获准区间叶子计划覆盖不足"):
         run_prepare(batch)
     assert not batch["output"].exists()
 
@@ -248,9 +292,9 @@ def test_bad_or_running_summary_creates_no_output(batch, kind):
     assert not batch["output"].exists()
 
 
-@pytest.mark.parametrize("kind", ["changed-source", "wrong-receipt-schema", "changed-config", "missing-ai-record",
-                                  "receipt-after-geometry", "wrong-report", "not-enforce", "late-review"])
-def test_invalid_admission_or_missing_review_is_rejected_before_any_manifest(batch, kind):
+@pytest.mark.parametrize("kind", ["changed-source", "wrong-receipt-schema", "changed-config",
+                                  "receipt-after-geometry", "wrong-report", "not-enforce"])
+def test_invalid_technical_receipt_is_rejected_before_any_manifest(batch, kind):
     receipt = json.loads(batch["receipt"].read_text())
     if kind == "changed-source":
         batch["source"].write_bytes(b"changed original")
@@ -258,15 +302,6 @@ def test_invalid_admission_or_missing_review_is_rejected_before_any_manifest(bat
         receipt["schema_version"] = "ordinary manifest"
     elif kind == "changed-config":
         Path(receipt["precheck_config"]).write_text("{}")
-    elif kind in {"missing-ai-record", "late-review"}:
-        report_path = Path(receipt["records"][0]["report_path"])
-        report = json.loads(report_path.read_text())
-        if kind == "missing-ai-record":
-            report["routes"]["handpose"].pop("review")
-        else:
-            report["routes"]["handpose"]["review"]["reviewed_at"] = batch["summary"]["started_at"] + 1
-        receipt["records"][0]["quality_decision"] = report["routes"]["handpose"]
-        write_json(report_path, report)
     elif kind == "receipt-after-geometry":
         receipt["verified_at"] = batch["summary"]["finished_at"] + 1
     elif kind == "wrong-report":

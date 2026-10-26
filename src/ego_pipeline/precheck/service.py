@@ -1,14 +1,14 @@
-"""目录／清单入口、内容缓存、复核历史和下游准入核对。"""
+"""来源验真、技术扫描、量化缓存与下游准入。"""
+
 from __future__ import annotations
 
-import copy
 import fcntl
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
-import resource
 import signal
 import stat
 import subprocess
@@ -16,14 +16,45 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from ..contracts import digest, file_digest
 from ..store import write_json
-from . import ANALYZER_VERSION, ROUTES, SCHEMA_VERSION
+from . import ANALYZER_VERSION, SCHEMA_VERSION
 from .output import publish
-from .policy import apply_reviews, deduplicate, evaluate_policy, review_kind, reviewable
+from .settings import policy_key as current_policy_key
 from .settings import validate_settings
+
+_VERIFICATION_BATCH = ContextVar("precheck_verification_batch", default=None)
+
+
+@contextmanager
+def admission_verification_batch():
+    """同一提交事务内共享完整内容验真；结束前再次检查所有源身份。"""
+    if _VERIFICATION_BATCH.get() is not None:
+        yield
+        return
+    proofs = {}
+    token = _VERIFICATION_BATCH.set(proofs)
+    try:
+        yield
+        for (path, _sha), signature in proofs.items():
+            if source_stat(path) != signature:
+                raise ValueError("整批准入核验期间源文件变化")
+    finally:
+        _VERIFICATION_BATCH.reset(token)
+
+
+def verify_source_identity(path, sha):
+    signature = source_stat(path)
+    proofs = _VERIFICATION_BATCH.get()
+    if proofs is not None and proofs.get((path, sha)) == signature:
+        return
+    if file_digest(path) != sha or source_stat(path) != signature:
+        raise ValueError("源文件已经变化")
+    if proofs is not None:
+        proofs[(path, sha)] = signature
 
 
 def reject_nonfinite(value):
@@ -51,9 +82,13 @@ def collect_sources(*, input_dir=None, manifest=None, output=None):
         directory = Path(input_dir).expanduser().resolve()
         if not directory.is_dir():
             raise ValueError("输入目录不存在")
-        raw = [{"video_path": str(p)} for p in sorted(directory.rglob("*"))
-               if p.suffix.lower() == ".mp4" and p.is_file()
-               and (output is None or not p.resolve().is_relative_to(Path(output).resolve()))]
+        raw = [
+            {"video_path": str(p)}
+            for p in sorted(directory.rglob("*"))
+            if p.suffix.lower() == ".mp4"
+            and p.is_file()
+            and (output is None or not p.resolve().is_relative_to(Path(output).resolve()))
+        ]
         base = directory
     else:
         raw = read_jsonl(manifest)
@@ -76,45 +111,36 @@ def collect_sources(*, input_dir=None, manifest=None, output=None):
         provenance = item.get("provenance", {})
         if not isinstance(provenance, dict):
             raise ValueError("provenance 必须为对象")
-        sources.append({"source_id": sid, "video_path": str(path), "input_path": str(input_path),
-                        "provenance": provenance})
+        metadata = provenance.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        sources.append(
+            {
+                "source_id": sid,
+                "video_id": item.get("video_id", metadata.get("video_id", sid)),
+                "import_id": item.get("import_id", provenance.get("catalog_import_id")),
+                "video_path": str(path),
+                "input_path": str(input_path),
+                "provenance": provenance,
+            }
+        )
     if not sources:
         raise ValueError("没有找到 MP4 文件／视频清单为空")
     return sources
 
 
 @contextmanager
-def output_lock(root):
+def output_lock(root, *, wait=False):
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".precheck.lock").open("a+") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             raise RuntimeError("同一预检输出目录正在被其他进程使用") from exc
         try:
             yield root
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
-
-
-def analysis_identity(config):
-    settings = dict(config["analysis"])
-    settings["model_path"] = bool(settings["model_path"])
-    versions = {}
-    for package in ("av", "numpy", "Pillow", "mediapipe", "opencv-python", "opencv-python-headless", "opencv-contrib-python"):
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = None
-    try:
-        versions["ffprobe"] = subprocess.run(["ffprobe", "-version"], capture_output=True, timeout=10,
-                                             check=True, text=True).stdout.splitlines()[0]
-    except (OSError, subprocess.SubprocessError):
-        versions["ffprobe"] = None
-    code = {name: file_digest(Path(__file__).parent / name)
-            for name in ("analyzer.py", "vision.py", "settings.py", "__init__.py")}
-    return {"analyzer": ANALYZER_VERSION, "settings": settings, "versions": versions, "code": code}
 
 
 def source_stat(path):
@@ -136,56 +162,80 @@ def hash_source(path, deadline):
     return result.hexdigest(), count
 
 
-def error_analysis(code):
-    return {"schema_version": SCHEMA_VERSION, "status": "error", "media_invalid": False,
-            "issues": [code], "coverage": {"decode": "incomplete"}, "metrics": {}, "metadata": {},
-            "hand_status": "unavailable", "evidence": []}
-
-
-def lookup_cache(root, key):
-    pointer = root / "cache" / key / "success.json"
+def process_identity(pid):
+    """Linux 同时记录启动时刻和退出状态；其他 POSIX 依靠真实父子关系。"""
     try:
-        cache = json.loads(pointer.read_text())
-        directory = root / cache["directory"]
-        if not directory.resolve().is_relative_to(root / "attempts"):
-            return None
-        if "analysis.json" not in cache["artifacts"]:
-            return None
-        for name, sha in cache["artifacts"].items():
-            path = directory / name
-            if not path.resolve().is_relative_to(directory) or file_digest(path) != sha:
-                return None
-        analysis = json.loads((directory / "analysis.json").read_text())
-        if analysis["schema_version"] != SCHEMA_VERSION or analysis["status"] != "complete":
-            return None
-        if analysis.get("hand_status") == "error":
-            return None
-        if any(e["path"] not in cache["artifacts"] for e in analysis.get("evidence", [])):
-            return None
-        return analysis, directory
-    except (OSError, ValueError, KeyError, TypeError):
+        if sys.platform.startswith("linux"):
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return {"pid": pid, "mode": "linux_start_ticks", "start_ticks": fields[19], "state": fields[0]}
+        os.kill(pid, 0)
+        return {"pid": pid, "mode": "posix_parent_relation", "start_ticks": None, "state": "alive"}
+    except (OSError, ValueError, IndexError):
         return None
 
 
 def execute_analysis(source, config, directory):
+    controller = process_identity(os.getpid())
+    if controller is None or controller["state"] in {"Z", "X", "x"}:
+        raise RuntimeError("无法绑定分析控制器身份")
     directory.mkdir(parents=True, exist_ok=False)
-    write_json(directory / "request.json", {"video_path": source["video_path"], "analysis": config["analysis"]})
+    write_json(
+        directory / "request.json",
+        {
+            "video_path": source["video_path"],
+            "analysis": config["analysis"],
+            "schema_version": config.get("schema_version", SCHEMA_VERSION),
+            "admission_policy": config["admission_policy"],
+            "interval_policy": config.get("interval_policy", {}),
+            "controller": controller,
+        },
+    )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2]) + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("MPLCONFIGDIR", str(directory.parent.parent / "runtime-cache" / "matplotlib"))
     process = None
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
+
+    def stop_worker():
+        if process is not None and process.poll() is None:
+            try:
+                if os.getpgid(process.pid) == process.pid:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait()
+
     try:
         with (directory / "worker.log").open("wb") as log:
-            process = subprocess.Popen([sys.executable, "-m", "ego_pipeline.precheck.analyzer",
-                str(directory / "request.json"), str(directory)], stdout=subprocess.DEVNULL, stderr=log,
-                env=env, start_new_session=True)
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "ego_pipeline.precheck.analyzer",
+                    str(directory / "request.json"),
+                    str(directory),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                env=env,
+                start_new_session=True,
+            )
+            write_json(
+                directory / "worker-launch.json",
+                {
+                    "controller": controller,
+                    "worker": process_identity(process.pid),
+                    "worker_pid": process.pid,
+                    "expected_pgid": process.pid,
+                    "started_at": time.time(),
+                },
+            )
             try:
                 process.wait(timeout=config["analysis"]["timeout_s"])
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                stop_worker()
                 return error_analysis("analysis_timeout"), time.monotonic() - started, None
         if process.returncode:
             result = error_analysis("analysis_worker_failed")
@@ -194,91 +244,216 @@ def execute_analysis(source, config, directory):
         else:
             result = json.loads((directory / "analysis.json").read_text())
     except (OSError, ValueError) as exc:
+        stop_worker()
         result = error_analysis("analysis_worker_failed:" + type(exc).__name__)
     except BaseException:
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        stop_worker()
         raise
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return result, time.monotonic() - started, after.ru_utime + after.ru_stime - usage.ru_utime - usage.ru_stime
+    # RUSAGE_CHILDREN is shared by all controller threads and would count sibling
+    # workers repeatedly. This worker's own measurement also includes its ffprobe child.
+    worker_cost = result.get("cost")
+    cpu = (
+        worker_cost.get("cpu_seconds")
+        if result.get("status") == "complete" and isinstance(worker_cost, dict)
+        else None
+    )
+    if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not math.isfinite(cpu) or cpu < 0:
+        cpu = None
+    return result, time.monotonic() - started, cpu
+
+
+def load_snapshot(root):
+    root = Path(root).resolve()
+    snapshot = Path(json.loads((root / "latest.json").read_text())["snapshot"])
+    if not snapshot.is_relative_to(root / "runs"):
+        raise ValueError("预检快照路径无效")
+    return (
+        snapshot,
+        read_jsonl(snapshot / "reports.jsonl"),
+        validate_settings(json.loads((snapshot / "config.json").read_text())),
+    )
+
+
+def technical_identity(config):
+    return {
+        "technical_revision": config["technical_revision"],
+        "max_pixels": config["analysis"]["max_pixels"],
+        "timestamp_gap_s": config["interval_policy"]["timestamp_gap_s"],
+        "source_timeline_schema": "ego.source-timeline.v1",
+    }
+
+
+def analysis_identity(config):
+    versions = {}
+    for package in ("av", "numpy", "Pillow", "pyarrow"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    return {
+        "analyzer": ANALYZER_VERSION,
+        "technical": technical_identity(config),
+        "measurement": config["analysis"],
+        "versions": versions,
+        "code": {
+            name: file_digest(Path(__file__).parent / name)
+            for name in ("analyzer.py", "vision.py", "observations.py")
+        },
+    }
+
+
+def error_analysis(code):
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "admission_policy": "technical_only",
+        "status": "error",
+        "media_invalid": False,
+        "issues": [code],
+        "coverage": {"decode": "incomplete"},
+        "metrics": {},
+        "metadata": {},
+        "evidence": [],
+        "metric_computation_status": "unavailable",
+    }
+
+
+def lookup_cache(root, key, schema_version=SCHEMA_VERSION):
+    try:
+        pointer = json.loads((root / "cache" / key / "success.json").read_text())
+        directory = (root / pointer["directory"]).resolve()
+        if not directory.is_relative_to((root / "attempts").resolve()):
+            return None
+        for name, sha in pointer["artifacts"].items():
+            p = (directory / name).resolve()
+            if not p.is_relative_to(directory) or file_digest(p) != sha:
+                return None
+        analysis = json.loads((directory / "analysis.json").read_text())
+        if analysis.get("schema_version") != schema_version or analysis.get("status") != "complete":
+            return None
+        return analysis, directory
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def inspect_source(source, config, root, identity, force=False):
-    started, cpu = time.monotonic(), time.process_time()
+    thread_clock = getattr(time, "thread_time", None)
+    clock = thread_clock or time.process_time
+    started, cpu = time.monotonic(), clock()
     source = dict(source)
     source["sha256"] = None
-    cost = {"hash_bytes_read": 0, "worker_cpu_seconds": 0., "worker_wall_seconds": 0., "analysis_cached": False}
+    cost = {
+        "hash_bytes_read": 0,
+        "worker_cpu_seconds": 0.0,
+        "worker_wall_seconds": 0.0,
+        "analysis_cached": False,
+        "worker_cpu_scope": "not_started_this_attempt",
+        "controller_cpu_scope": "current_controller_thread"
+        if thread_clock
+        else "whole_controller_process_fallback; may_overlap_other_controller_work",
+    }
     directory = root / "attempts" / uuid.uuid4().hex
     attempt_id = directory.name
     analysis, key = error_analysis("not_started"), None
-    error_code, hashing = "source_unreadable", False
-    write_json(root / "attempt-ledger" / (attempt_id + ".json"),
-               {"status": "running", "source": source, "started_at": time.time()})
+    write_json(
+        root / "attempt-ledger" / (attempt_id + ".json"),
+        {
+            "status": "running",
+            "cost_status": "unsettled_unknown_until_controller_records_completion",
+            "source": source,
+            "started_at": time.time(),
+            "controller": process_identity(os.getpid()),
+            "execution_path": str(directory / "worker-execution.json"),
+        },
+    )
     try:
         before = source_stat(source["video_path"])
         source["size_bytes"] = before[2]
-        error_code, hashing = "source_hash_failed", True
         sha, size = hash_source(source["video_path"], time.monotonic() + config["analysis"]["timeout_s"])
-        hashing = False
         cost["hash_bytes_read"] += size
         source["sha256"] = sha
         if before != source_stat(source["video_path"]):
-            error_code = "source_changed_during_hash"
-            raise RuntimeError("source_changed_during_hash")
+            raise ValueError("source_changed_during_hash")
         key = digest({"source_sha256": sha, "recipe": identity})
-        if config["analysis"]["model_path"]:
-            error_code = "hand_model_missing_or_unreadable"
-            if file_digest(config["analysis"]["model_path"]) != config["analysis"]["model_sha256"]:
-                error_code = "hand_model_hash_mismatch"
-                raise ValueError("model_hash_mismatch")
-        error_code = "analysis_cache_or_worker_failed"
         cached = None if force else lookup_cache(root, key)
         if cached:
             analysis, directory = cached
             cost["analysis_cached"] = True
         else:
             analysis, wall, worker_cpu = execute_analysis(source, config, directory)
-            cost.update(worker_cpu_seconds=worker_cpu, worker_wall_seconds=wall)
-        # A second full hash detects changes even when size/mtime have been restored.
-        error_code, hashing = "source_verification_failed", True
-        after_sha, size = hash_source(source["video_path"], time.monotonic() + config["analysis"]["timeout_s"])
-        hashing = False
+            cost.update(
+                worker_cpu_seconds=worker_cpu,
+                worker_wall_seconds=wall,
+                worker_cpu_scope="analysis_worker_and_ffprobe_child; excludes_interpreter_startup_and_imports",
+            )
+        after, size = hash_source(source["video_path"], time.monotonic() + config["analysis"]["timeout_s"])
         cost["hash_bytes_read"] += size
-        if before != source_stat(source["video_path"]) or after_sha != sha:
+        if before != source_stat(source["video_path"]) or after != sha:
             analysis = error_analysis("source_changed_during_check")
-        elif (not cached and analysis.get("status") == "complete" and analysis.get("hand_status") != "error"):
-            files = ["analysis.json", *(e["path"] for e in analysis.get("evidence", []))]
-            write_json(root / "cache" / key / "success.json", {
-                "directory": str(directory.relative_to(root)), "artifacts": {f: file_digest(directory / f) for f in files}})
+        elif not cached and analysis.get("status") == "complete":
+            files = [
+                "analysis.json",
+                *(
+                    analysis[k]
+                    for k in ("observations_path", "frame_timeline_path", "metrics_path")
+                    if analysis.get(k)
+                ),
+            ]
+            write_json(
+                root / "cache" / key / "success.json",
+                {
+                    "directory": str(directory.relative_to(root)),
+                    "artifacts": {name: file_digest(directory / name) for name in files},
+                },
+            )
     except (OSError, ValueError, RuntimeError) as exc:
-        analysis = error_analysis("source_hash_timeout" if isinstance(exc, TimeoutError) else error_code)
-        if hashing:
-            cost["hash_bytes_read"] = None
-    cost.update(wall_seconds=time.monotonic() - started, controller_cpu_seconds=time.process_time() - cpu,
-                scope="this_attempt_only; analysis.cost is historical on cache hits")
-    if not cost["analysis_cached"]:
-        cost["decode_bytes_read"] = analysis.get("cost", {}).get("decode_bytes_read")
-    else:
-        cost["decode_bytes_read"] = 0
-    write_json(root / "attempt-ledger" / (attempt_id + ".json"),
-               {"status": analysis["status"], "source": source, "cost": cost, "finished_at": time.time()})
-    policy_key = digest(config["rules"])
-    return {"schema_version": SCHEMA_VERSION, "source": source, "analysis_key": key,
-            "analysis": analysis, "analysis_dir": str(directory), "policy_key": policy_key,
-            "rules_revision": config["rules"]["revision"], "cost": cost, "created_at": time.time(),
-            "report_id": digest({"source": source, "analysis_key": key, "policy_key": policy_key}),
-            "routes": evaluate_policy(analysis, config["rules"])}
+        analysis = error_analysis("source_hash_timeout" if isinstance(exc, TimeoutError) else str(exc))
+        cost["hash_bytes_read"] = None
+    cost.update(
+        wall_seconds=time.monotonic() - started,
+        controller_cpu_seconds=clock() - cpu,
+        decode_bytes_read=0 if cost["analysis_cached"] else analysis.get("cost", {}).get("decode_bytes_read"),
+    )
+    write_json(
+        root / "attempt-ledger" / (attempt_id + ".json"),
+        {"status": analysis["status"], "source": source, "cost": cost, "finished_at": time.time()},
+    )
+    from .intervals import evaluate
+    from .v2_policy import archive_artifacts
 
-
-def reviews_history(root):
-    path = root / "reviews.json"
-    return json.loads(path.read_text()) if path.exists() else []
+    technical_key = digest({"source_sha256": source.get("sha256"), "recipe": technical_identity(config)})
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "admission_policy": "technical_only",
+        "source": source,
+        "analysis_key": key,
+        "technical_key": technical_key,
+        "analysis": analysis,
+        "analysis_dir": str(directory),
+        "policy_key": current_policy_key(config),
+        "rules_revision": config["technical_revision"],
+        "cost": cost,
+        "created_at": time.time(),
+        "technical_policy": config["interval_policy"],
+        "routes": evaluate(analysis, directory, config),
+        "quality_accuracy_claim": False,
+        "validation_status": "engineering_only",
+    }
+    report["report_id"] = digest(
+        {
+            "source": source,
+            "technical_key": technical_key,
+            "analysis_key": key,
+            "policy_key": report["policy_key"],
+        }
+    )
+    report["analysis_artifacts"] = archive_artifacts(report)
+    return report
 
 
 def finish_batch(root, reports, config, cost):
-    apply_reviews(reports, reviews_history(root))
-    deduplicate(reports)
+    from .v2_policy import deduplicate_intervals
+
+    deduplicate_intervals(reports)
     snapshot = root / "runs" / uuid.uuid4().hex
     result = publish(snapshot, reports, config, cost)
     write_json(root / "latest.json", {"snapshot": str(snapshot), "summary": result})
@@ -296,108 +471,34 @@ def run_precheck(*, input_dir=None, manifest=None, output, config, force=False):
         for i, source in enumerate(sources):
             report = inspect_source(source, config, root, identity, force)
             reports.append(report)
-            print(f"预检 {i + 1}/{len(sources)}：{source['source_id']} "
-                  + ", ".join(f"{r}={report['routes'][r]['decision']}" for r in ROUTES), file=sys.stderr)
-        cpu = [r["cost"]["worker_cpu_seconds"] for r in reports]
-        hash_bytes = [r["cost"]["hash_bytes_read"] for r in reports]
-        video_seconds = sum(r["analysis"].get("metadata", {}).get("duration_s", 0) for r in reports)
-        controller_cpu = sum(r["cost"]["controller_cpu_seconds"] for r in reports)
-        cost = {"wall_seconds": time.monotonic() - started,
-                "worker_cpu_seconds": sum(cpu) if all(c is not None for c in cpu) else None,
-                "controller_cpu_seconds": controller_cpu,
-                "hash_bytes_read": sum(hash_bytes) if all(b is not None for b in hash_bytes) else None,
-                "known_source_video_seconds": video_seconds,
-                "cpu_seconds_per_known_source_hour": (controller_cpu + sum(cpu)) / (video_seconds / 3600)
-                if video_seconds and all(c is not None for c in cpu) else None,
-                "analysis_cache_hits": sum(r["cost"]["analysis_cached"] for r in reports),
-                "scope": "current_batch; all attempts including prior failures retained in attempt-ledger",
-                "money": None, "physical_io_bytes": None}
+            print(f"技术扫描 {i + 1}/{len(sources)}：{source['source_id']}", file=sys.stderr)
+        costs = [r["cost"] for r in reports]
+
+        def total(k):
+            vals = [c.get(k) for c in costs]
+            return sum(vals) if all(isinstance(v, (int, float)) for v in vals) else None
+
+        cost = {
+            k: total(k)
+            for k in (
+                "hash_bytes_read",
+                "decode_bytes_read",
+                "worker_cpu_seconds",
+                "worker_wall_seconds",
+                "controller_cpu_seconds",
+            )
+        }
+        cost.update(
+            wall_seconds=time.monotonic() - started,
+            analysis_cache_hits=sum(c["analysis_cached"] for c in costs),
+        )
         return finish_batch(root, reports, config, cost)
 
 
-def load_snapshot(root):
-    root = Path(root).resolve()
-    snapshot = Path(json.loads((root / "latest.json").read_text())["snapshot"])
-    if not snapshot.is_relative_to(root / "runs"):
-        raise ValueError("预检快照路径无效")
-    return snapshot, read_jsonl(snapshot / "reports.jsonl"), json.loads((snapshot / "config.json").read_text())
-
-
-class ReviewConflict(ValueError):
-    """当前批次已变化，客户端必须重新加载后再提交。"""
-
-
-def import_reviews(root, review_file):
-    return import_review_records(root, read_jsonl(review_file))
-
-
-def import_review_records(root, incoming, *, expected_snapshot=None):
-    """文件导入和浏览器复核共用同一事务，批次检查必须在写锁内。"""
-    with output_lock(root) as root:
-        current, reports, config = load_snapshot(root)
-        if expected_snapshot is not None and current.name != expected_snapshot:
-            raise ReviewConflict("批次已更新，请刷新后核对最新结论再提交")
-        by_id = {r["report_id"]: r for r in reports}
-        history = reviews_history(root)
-        if not isinstance(incoming, list) or not incoming:
-            raise ValueError("复核清单为空")
-        for item in incoming:
-            if not isinstance(item, dict):
-                raise ValueError("复核记录必须是对象")
-            kind = review_kind(item)
-            report = by_id.get(item.get("report_id"))
-            if report is None:
-                raise ValueError("复核必须引用当前报告 report_id")
-            allowed = ("pass", "exclude", "review") if kind == "ai" else ("pass", "exclude")
-            if item.get("route") not in ROUTES or item.get("decision") not in allowed:
-                raise ValueError("复核 route／decision 无效")
-            if any(not isinstance(item.get(k), str) or not item[k].strip() for k in ("reviewer", "evidence")):
-                raise ValueError("复核必须提供 reviewer 和 evidence")
-            if (item.get("source_sha256") != report["source"]["sha256"]
-                    or item.get("rules_revision") != report["rules_revision"]):
-                raise ValueError("复核源指纹或规则版本不一致")
-            if item["decision"] == "pass" and not reviewable(report, item["route"]):
-                raise ValueError("损坏、检测失败、覆盖不足或显示／时间轴异常不能通过复核改成通过")
-            if file_digest(report["source"]["video_path"]) != item["source_sha256"]:
-                raise ValueError("源文件已变化，请重新预检")
-            history.append({**item, "review_kind": kind,
-                            "review_id": uuid.uuid4().hex, "reviewed_at": time.time()})
-        # Rebuild from policy, rather than retaining a previous duplicate/manual decision.
-        reports = copy.deepcopy(reports)
-        for report in reports:
-            report["routes"] = evaluate_policy(report["analysis"], config["rules"])
-        write_json(root / "reviews.json", history)
-        return finish_batch(root, reports, config, {"scope": "review_republication", "money": None})
-
-
 def verify_admission(entry, *, route, config):
-    """消费方在提交前调用；显式要求当前配置，完整核对源文件和当前快照。"""
+    from .v2_policy import verify_interval_admission
+
     config = validate_settings(config)
-    if (route not in ROUTES or config["mode"] != "enforce" or entry.get("route") != route
-            or entry.get("decision") != "pass" or entry.get("schema_version") != SCHEMA_VERSION
-            or entry.get("policy_key") != digest(config["rules"])):
-        raise ValueError("准入用途、模式或当前规则不匹配")
-    snapshot = Path(entry["snapshot"]).resolve()
-    root = snapshot.parent.parent
-    latest, _, saved_config = load_snapshot(root)
-    if latest != snapshot:
-        raise ValueError("旧批次清单已经失效，请读取 latest.json")
-    if saved_config["mode"] != "enforce":
-        raise ValueError("报告模式的候选清单不能提交标注")
-    report_path = snapshot / "reports" / (entry["source_id"] + ".json")
-    if not report_path.resolve().is_relative_to(snapshot / "reports"):
-        raise ValueError("准入报告路径无效")
-    report = json.loads(report_path.read_text())
-    if (report["report_id"] != entry.get("report_id") or report["routes"][route]["decision"] != "pass"
-            or report["source"]["video_path"] != entry.get("video_path")
-            or report["source"]["sha256"] != entry.get("source_sha256")):
-        raise ValueError("准入记录与报告不一致")
-    expected_key = digest({"source_sha256": entry["source_sha256"], "recipe": analysis_identity(config)})
-    if expected_key != report["analysis_key"] or entry.get("analysis_key") != expected_key:
-        raise ValueError("检测配方／模型／运行时版本已变化，需重新预检")
-    before = source_stat(entry["video_path"])
-    if file_digest(entry["video_path"]) != entry["source_sha256"] or before != source_stat(entry["video_path"]):
-        raise ValueError("源文件已变化，准入失效")
-    if config["analysis"]["model_path"] and file_digest(config["analysis"]["model_path"]) != config["analysis"]["model_sha256"]:
-        raise ValueError("模型文件已变化")
-    return True
+    if entry.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("旧准入契约已退役，需要新版技术扫描")
+    return verify_interval_admission(entry, route=route, config=config)

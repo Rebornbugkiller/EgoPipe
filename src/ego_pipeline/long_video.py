@@ -144,14 +144,18 @@ def _run(sessions, config, root, progress, shared_executor, close_executor, clip
                     "source_fingerprint": source["fingerprints"]["video_path"],
                     "calibration_group_id": source["session"]["session_id"],
                     "coordinate_scope": "independent_clip", "coordinate_segment_id": clip_id,
-                    "parent_clip_id": parent_clip, "cut_reason": "buffer_capacity" if parent_clip else "duration"}
+                    "parent_clip_id": parent_clip, "cut_reason": "buffer_capacity" if parent_clip else
+                    "precheck_interval" if source["session"].get("allowed_intervals") is not None else "duration"}
             source["leaves"][clip_id] = clip
             if clip_source is None:
                 clips_waiting.append((source["session"]["session_id"], clip))
         write_json(root / "source-plans" / (source["session"]["session_id"] + ".json"), {
             "source_id": source["session"]["session_id"], "source_index_path": source["index_path"],
             "fingerprints": source["fingerprints"], "segments": list(source["leaves"].values()),
-            "motion_precheck": source["index"].get("motion_precheck"), "excluded_frames": 0})
+            "motion_precheck": source["index"].get("motion_precheck"),
+            "allowed_intervals": source["session"].get("allowed_intervals"),
+            "excluded_frames": source["index"]["frame_count"] - sum(
+                item["frame_end"] - item["frame_start"] for item in source["leaves"].values())})
 
     def make_clip(parent, clip):
         source = sources[parent]
@@ -229,7 +233,8 @@ def _run(sessions, config, root, progress, shared_executor, close_executor, clip
         if stage == "index":
             c["index"] = json.loads(Path(c["index_path"]).read_text())
             if c["parent"] is None:
-                segments = plan_video_segments(c["index"], target_s=options["target_s"], max_s=options["max_s"])
+                segments = plan_video_segments(c["index"], target_s=options["target_s"], max_s=options["max_s"],
+                    allowed_intervals=c["session"].get("allowed_intervals"))
                 if c["preparing_ahead"]:
                     c["prepared_segments"] = segments
                 else:
@@ -297,10 +302,17 @@ def _run(sessions, config, root, progress, shared_executor, close_executor, clip
         if clip_source is not None and not c.get("foreign") and c.get("global_status"):
             completed_hours = sum(c["leaves"][sid]["duration_s"] / 3600
                 for sid, row in c["global_status"]["clips"].items() if row["status"] == "succeeded")
+        allowed = c["session"].get("allowed_intervals")
+        source_seconds = c.get("index", {}).get("duration_s")
+        admitted_seconds = sum(row["end_s"] - row["start_s"] for row in allowed) if allowed is not None else source_seconds
         return {"source_id": c["session"]["session_id"], "status": status, "clip_ids": leaves,
             **({"produced_here": not c.get("foreign", False)} if clip_source is not None else {}),
             "errors": c["errors"], "duration_s": c.get("index", {}).get("duration_s"),
             "completed_video_hours": completed_hours,
+            "processing_scope": "admitted_intervals" if allowed is not None else "full_source",
+            "admitted_video_hours": admitted_seconds / 3600 if admitted_seconds is not None else None,
+            "not_admitted_video_hours": max(0., source_seconds - admitted_seconds) / 3600
+                if source_seconds is not None and admitted_seconds is not None else None,
             "motion_precheck": c.get("index", {}).get("motion_precheck"), "excluded_video_hours": 0.0}
 
     try:

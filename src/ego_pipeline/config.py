@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -103,6 +104,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("cluster 必须为对象")
     if config["executor"] not in {"local", "ray"}:
         raise ValueError("executor 必须为 local 或 ray")
+    validate_ray_temp_dir(config)
     if config["scheduler"] not in {"barrier", "streaming"}:
         raise ValueError("scheduler 必须为 barrier 或 streaming")
     validate_long_video(config)
@@ -219,6 +221,23 @@ def validate_long_video(config: dict[str, Any]) -> None:
         raise ValueError("long_video.motion_precheck 必须为对象")
     if options["enabled"] and config["scheduler"] != "streaming":
         raise ValueError("long_video 需要 scheduler=streaming")
+
+
+def validate_ray_temp_dir(config: dict[str, Any]) -> None:
+    """本机 Ray 会在临时根追加 session/socket 后缀，提前检查 Unix socket 字节上限。"""
+    if config.get("executor") != "ray" or config.get("ray_address") is not None:
+        return
+    directory = config.get("ray_temp_dir")
+    if directory is None:
+        return
+    if not isinstance(directory, str) or not Path(directory).is_absolute() or "\x00" in directory:
+        raise ValueError("ray_temp_dir 必须是绝对本地目录")
+    # Linux PID_MAX_LIMIT 至多七位；日期、微秒和 socket 名与 Ray 本地 session 布局一致。
+    suffix = "/session_2000-01-01_00-00-00_000000_9999999/sockets/plasma_store"
+    size = len(os.fsencode(directory.rstrip("/") + suffix))
+    if size > 107:
+        raise ValueError(f"ray_temp_dir 过长：Ray socket 路径预计 {size} 字节，超过 AF_UNIX 的 107 字节上限；"
+                         "请显式配置更短的本机临时目录")
 
 
 def source_version() -> str:

@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import threading
+import time
 from contextlib import contextmanager
 from fractions import Fraction
 
@@ -148,14 +149,14 @@ def test_caption_only_shell_range_and_safe_rendering(batch):
     root, source, _, _ = batch
     with running(root) as server:
         status, headers, home = request(server, "/")
-        assert status == 200 and b'nav-caption' in home and b'caption-frame' in home
+        assert status == 200 and b'href="#caption"' in home and b'caption-frame' in home
         assert b'data-default-module="caption"' in home
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         script = request(server, "/app.js")[2]
-        assert b"if (true && !location.hash)" in script
+        assert b"document.body.dataset.defaultModule" in script
         assert b"new URLSearchParams(location.search)" in script
-        assert b"target.searchParams.set('run', params.get('run'))" in script
-        assert b"if (!frame.getAttribute('src')) {" in script
+        # Batch ownership and refresh isolation execute the real JS in test_workbench_shell.
+        assert b"if (!frame.getAttribute('src')) frame.src = targetFor(name)" in script
         assert data(server, "/api/batch")["snapshot"] is None
         assert request(server, "/hand-qc/")[0] == 200
         assert request(server, "/hand-qc/api/workbench")[0] == 404
@@ -169,7 +170,7 @@ def test_caption_only_shell_range_and_safe_rendering(batch):
         assert head_headers["Content-Length"] == headers["Content-Length"]
         assert "frame-ancestors 'self'" in head_headers["Content-Security-Policy"]
         assert b's.start_s-state.result.source.start_s' in page
-        assert b'text.textContent=s.caption' in page
+        assert b'renderCaption(text,s.caption)' in page
         batch_data = data(server, "/caption/api/batch")
         assert batch_data["sessions"][0]["session_id"] == "one"
         result = data(server, "/caption/api/source?id=one")
@@ -348,3 +349,93 @@ def test_old_run_cannot_write_current_even_when_result_version_is_identical(batc
         assert data(server, "/caption/api/export?id=one&run=run-one&mode=raw")["result_version"] == report["result_version"]
         body["run_id"] = "run-two"
         assert request(server, "/caption/api/review", "POST", json.dumps(body), headers)[0] == 200
+
+
+def test_async_preview_http_contract_full_frames_and_original_compatibility(batch):
+    root, original, report, _ = batch
+    source_bytes = original.read_bytes()
+    with running(root) as server:
+        endpoint = "/caption/api/playback?id=one&version=" + report["result_version"] + "&run=run-one"
+        media = "/caption/api/media?id=one&quality=preview&version=" + report["result_version"]
+        assert request(server, media)[0] == 202  # 缓存未准备时不返回半截视频。
+        first = data(server, endpoint)
+        assert first["state"] == "preparing" and first["preview_url"] is None
+        assert first["original_url"].startswith("/caption/api/media?")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            ready = data(server, endpoint)
+            if ready["state"] == "ready":
+                break
+            assert ready["state"] != "failed", ready
+            time.sleep(.01)
+        else:
+            pytest.fail("HTTP 预览准备未完成")
+        assert ready["frame_count"] == 50 and ready["preserved_all_video_frames"]
+        assert ready["source_offset_s"] == 12.5
+        assert ready["time_transform"] == {"scale": 1., "source_offset_s": 12.5}
+        assert ready["max_bitrate_bps"] == 1_600_000 and ready["audio"] is False
+        assert ready["elapsed_s"] >= 0 and ready["width"] == 32 and ready["height"] == 24
+        status, _, content = request(server, ready["preview_url"])
+        assert status == 200
+        with av.open(io.BytesIO(content)) as decoded:
+            frames = list(decoded.decode(video=0))
+        assert len(frames) == 50
+        assert float(frames[0].pts * frames[0].time_base) == 0
+        assert float(frames[-1].pts * frames[-1].time_base) == 4.9
+        status, _, ranged = request(server, ready["preview_url"], headers={"Range": "bytes=2-8"})
+        assert status == 206 and ranged == content[2:9]
+        assert request(server, ready["original_url"])[0] == 200
+        assert request(server, "/caption/api/media?id=one&quality=unknown")[0] == 400
+        assert request(server, endpoint.replace(report["result_version"], "bad-version"))[0] == 409
+        assert original.read_bytes() == source_bytes
+        original.write_bytes(source_bytes + b"changed")
+        assert data(server, endpoint)["state"] == "failed"
+        assert request(server, ready["preview_url"])[0] == 409
+
+
+def test_preview_builder_never_blocks_source_api_and_failed_job_has_no_media(batch, monkeypatch):
+    from ego_pipeline.caption import web
+    from ego_pipeline.caption.playback import PlaybackCache
+
+    root, _, report, _ = batch
+    started, release = threading.Event(), threading.Event()
+
+    def builder(*_):
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("test encoder failed")
+
+    monkeypatch.setattr(web, "PlaybackCache", lambda path: PlaybackCache(path, workers=1, builder=builder))
+    with running(root) as server:
+        endpoint = "/caption/api/playback?id=one&version=" + report["result_version"]
+        assert data(server, endpoint)["state"] == "preparing"
+        assert started.wait(2)
+        assert data(server, "/caption/api/source?id=one")["result"]["result_version"] == report["result_version"]
+        assert request(server, "/caption/api/media?id=one&quality=preview")[0] == 202
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            failed = data(server, endpoint)
+            if failed["state"] == "failed":
+                break
+            time.sleep(.01)
+        else:
+            pytest.fail("预览失败状态没有发布")
+        assert failed["preview_url"] is None and "test encoder failed" in failed["error"]
+        assert request(server, "/caption/api/media?id=one&quality=preview")[0] == 409
+
+
+def test_caption_ui_asset_updates_without_restarting_or_changing_review_token(batch, tmp_path, monkeypatch):
+    root, _, _, _ = batch
+    asset = tmp_path / 'caption.html'
+    asset.write_text('<html>first<script>void 0;</script></html>')
+    monkeypatch.setenv('EGO_CAPTION_UI_PATH', str(asset))
+    with running(root) as server:
+        token = data(server, '/caption/api/batch')['csrf_token']
+        status, headers, page = request(server, '/caption/')
+        assert status == 200 and b'first' in page and b'<script nonce=' in page
+        assert "frame-ancestors 'self'" in headers['Content-Security-Policy']
+        asset.write_text('<html>second<script>void 0;</script></html>')
+        status, _, page = request(server, '/caption/')
+        assert status == 200 and b'second' in page and b'first' not in page
+        assert data(server, '/caption/api/batch')['csrf_token'] == token

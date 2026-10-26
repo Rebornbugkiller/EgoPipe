@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>量化条件选数</title><link rel="stylesheet" href="/metrics-ui.css"><script src="/metrics-ui.js" defer></script></head>
+<body><main>
+<header><a href="/">返回工作台</a><span>原始数据 · 标注后数值</span></header>
+<h1>量化条件选数</h1>
+<p class="intro">先选固定批次，再写筛选条件。这里记录测量值，由你决定选哪些数据。</p>
+<section aria-labelledby="input-title"><h2 id="input-title">输入批次</h2>
+<div class="inputs"><label>原始画面量化<select id="raw-run"><option value="">不关联</option></select></label><label>标注后量化<select id="post-run"><option value="">不关联</option></select></label><label>查看结果<select id="target"><option value="video">视频</option><option value="frame">原始帧</option><option value="interval">连续区间</option></select></label><label>数值明细<select id="details-scope"><option value="conditions">仅本次条件涉及的指标 / 元素</option><option value="all">选中帧的全部指标 / 元素</option></select></label></div>
+<p class="note">联合查询按导入批次、视频编号和整视频 SHA-256 对齐；帧还会核对原始帧号与 PTS。原始画面抽样值只作用于实际采样帧。</p>
+</section>
+<section aria-labelledby="conditions-title"><div class="row"><h2 id="conditions-title">筛选条件</h2><button type="button" id="add-condition">＋ 添加条件</button></div><p class="note">多条条件使用 AND，同一帧都满足才命中。留空会保留所选批次的全部记录；不会默认排除 inferred。只做视频汇总时不展开帧明细。数值缺测不匹配，查缺测时请显式选择“缺测”。</p>
+<div id="conditions"></div><p id="no-conditions" class="empty">还没有条件。</p>
+<div class="row submit-row"><button type="button" id="submit" class="primary">创建固定选择</button><span id="catalog-state" role="status">正在加载指标目录…</span></div>
+</section>
+<section id="result" hidden aria-labelledby="result-title"><h2 id="result-title">选择结果</h2><p id="selection-id" class="mono"></p><p id="status" role="status"></p><pre id="error" hidden></pre><div id="downloads" class="downloads"></div>
+<div id="results-table" hidden><div class="row"><label>清单<select id="row-kind"><option value="videos">视频</option><option value="frames">帧</option><option value="intervals">区间</option></select></label><span id="count"></span></div><div class="scroll"><table><thead><tr><th>视频 / 来源</th><th>原始范围</th><th>数值与身份</th></tr></thead><tbody id="rows"></tbody></table></div><div class="row pager"><button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button></div></div>
+<details><summary>固定输入与查询定义</summary><pre id="snapshot"></pre></details>
+</section>
+<footer>只导出选数清单和量化明细，不剪原片、不生成训练 mask、不改变标注任务资格。区间使用原始时间轴左闭右开范围；时长缺测会保留空端点。</footer>
+</main></body></html>

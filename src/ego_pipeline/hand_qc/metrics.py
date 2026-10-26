@@ -1,41 +1,63 @@
 """不依赖模型的逐帧指标和可追溯事件。距离默认按掌长归一化。"""
 
-import hashlib
-
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from ..geometry import HAND_ORDER
 from ..hand_diagnostics import failure_reasons
 from ..hand_temporal import PARENTS
-from .review_policy import corroboration, decorate
 
-LABELS = {
-    "annotation_gap": "标注缺失（未判定可见性）", "processing_failure": "未完成重建",
-    "invalid_depth": "关节位于相机后方",
-    "degenerate_bone": "骨段退化", "bone_change": "骨长变化",
-    "bone_ratio_change": "骨段比例变化", "joint_bend_deg": "关节弯曲异常",
-    "wrist_residual": "腕位置短时突变", "finger_residual": "局部手指短时突变",
-    "rotation_residual_deg": "腕旋转短时突变", "boundary_displacement": "断点前后位置变化",
-    "flow_residual": "图像与标注运动不一致",
-    "freeze_motion": "疑似标注冻结", "data_error": "数据读取或契约错误",
+METHOD_VERSION = "coordinate-metrics-v4"
+METRIC_DEFINITIONS = {
+    "bone_length": {"unit": "track_unit", "elements": list(range(1, 21)), "element_kind": "bone"},
+    "bone_ratio": {"unit": "ratio", "elements": list(range(1, 21)), "element_kind": "bone"},
+    "bone_change": {"unit": "ratio", "elements": list(range(1, 21)), "element_kind": "bone"},
+    "bone_ratio_change": {"unit": "ratio", "elements": list(range(1, 21)), "element_kind": "bone"},
+    "joint_bend_deg": {"unit": "deg", "elements": list(range(21)), "element_kind": "joint"},
+    "finger_residual": {"unit": "palm_length", "elements": list(range(1, 21)), "element_kind": "joint"},
+    "wrist_residual": {"unit": "palm_length", "elements": [0], "element_kind": "joint"},
+    "rotation_residual_deg": {"unit": "deg", "elements": [0], "element_kind": "hand"},
+    "boundary_displacement": {"unit": "palm_length", "elements": [0], "element_kind": "hand"},
+    "flow_residual": {"unit": "palm_length_px", "elements": list(range(21)), "element_kind": "joint"},
+    "flow_observed_motion": {"unit": "palm_length_px", "elements": list(range(21)), "element_kind": "joint"},
+    "flow_projected_motion": {"unit": "palm_length_px", "elements": list(range(21)), "element_kind": "joint"},
 }
-IMAGE_TYPES = {"flow_residual", "freeze_motion"}
+for _name, _definition in METRIC_DEFINITIONS.items():
+    _definition["coordinate_space"] = (
+        "image" if _name.startswith("flow_") else "wrist_local" if _name == "finger_residual" else "camera"
+    )
+    _definition["method_version"] = METHOD_VERSION
+    _definition["missing_policy"] = "null_with_reason; never zero-filled"
+LABELS = {name: name for name in METRIC_DEFINITIONS}
 
 
-def metric(hand, name, values, joints=None):
-    values = np.atleast_1d(values)
-    good = np.isfinite(values)
-    if not good.any():
-        return
-    ix = int(np.nanargmax(np.where(good, values, np.nan)))
+def metric(hand, name, values, joints=None, missing_reason="not_computable"):
+    """保留所有元素；最大值仅为摘要，不是判断。"""
+    values = np.atleast_1d(values).astype(float)
+    ids = list(joints) if joints is not None else list(range(len(values)))
+    definition = METRIC_DEFINITIONS.get(
+        name, {"unit": "method_unit", "elements": ids, "element_kind": "joint"}
+    )
+    elements = definition["elements"]
+    by_id = dict(zip(ids, values, strict=True))
+    full = [float(by_id[k]) if k in by_id and np.isfinite(by_id[k]) else None for k in elements]
+    good = [v for v in full if v is not None]
     hand["metrics"][name] = {
-        "value": float(values[ix]),
-        "joint_indices": [int(joints[ix])] if joints is not None else [0],
+        "values": full,
+        "valid": [v is not None for v in full],
+        "reasons": [None if v is not None else missing_reason for v in full],
+        "element_ids": elements,
+        "element_kind": definition["element_kind"],
+        "unit": definition["unit"],
+        "method_version": METHOD_VERSION,
+        "value": max(good) if good else None,
+        "joint_indices": [elements[full.index(max(good))]] if good else [],
     }
+    if definition["element_kind"] == "bone":
+        hand["metrics"][name]["bone_edges"] = [[int(PARENTS[k]), k] for k in elements]
 
 
-def coordinate_frames(track, cfg, source_offset=0, break_frames=()):
+def iter_coordinate_frames(track, cfg, source_offset=0, break_frames=()):
     track.validate()
     n = len(track.timestamps_s)
     if not n:
@@ -71,108 +93,156 @@ def coordinate_frames(track, cfg, source_offset=0, break_frames=()):
     epochs = np.cumsum(hard_breaks, axis=0)
     dt = np.diff(track.timestamps_s)
     end_times = np.r_[track.timestamps_s[1:], track.timestamps_s[-1] + (np.median(dt) if len(dt) else 1 / 30)]
-    rows = []
-    for i, t in enumerate(track.timestamps_s):
-        rows.append({"frame_index": i, "source_frame_index": i + source_offset,
-                     "timestamp_s": float(t), "end_s": float(end_times[i]),
-                     "image_status": "not_checked", "hands": [
-                         {"side": side, "valid": bool(track.valid[i, h]),
-                          "inferred": bool(track.inferred[i, h]), "reason": int(reasons[i, h]),
-                          "reason_source": reason_source, "segment_id": int(segment[i, h]),
-                          "metrics": {}, "flags": [], "projected": None,
-                          "projection_state": "not_checked", "flow_state": "not_checked"}
-                         for h, side in enumerate(HAND_ORDER)]})
+    prepared = []
     for h in range(2):
         xyz = track.joints_camera[:, h]
         bones = xyz[:, 1:] - xyz[:, PARENTS[1:]]
         lengths = np.linalg.norm(bones, axis=-1)
         palms = np.linalg.norm(xyz[:, 9] - xyz[:, 0], axis=-1)
         local = np.einsum("nji,nkj->nki", track.wrist_rotations_camera[:, h], xyz - xyz[:, :1])
+        references = {}
+        neighbours = {}
         for seg in np.unique(segment[:, h]):
             ids = np.flatnonzero((segment[:, h] == seg) & track.valid[:, h])
             if not len(ids):
                 continue
-            reference = np.median(lengths[ids], axis=0)
-            ratios = lengths[ids] / np.maximum(palms[ids, None], 1e-12)
-            reference_ratio = np.median(ratios, axis=0)
+            ratios = np.divide(
+                lengths[ids],
+                palms[ids, None],
+                out=np.full_like(lengths[ids], np.nan),
+                where=palms[ids, None] > 1e-12,
+            )
+            reference_ratio = np.array(
+                [
+                    np.median(column[np.isfinite(column)]) if np.isfinite(column).any() else np.nan
+                    for column in ratios.T
+                ]
+            )
+            references[seg] = (len(ids), np.median(lengths[ids], axis=0), reference_ratio)
             for j, i in enumerate(ids):
-                hand = rows[i]["hands"][h]
-                if np.any(xyz[i, :, 2] <= 0):
-                    hand["flags"].append("invalid_depth")
-                if np.any(lengths[i] <= 1e-10) or palms[i] <= 1e-10:
-                    hand["flags"].append("degenerate_bone")
-                if len(ids) >= 3:
-                    metric(hand, "bone_change", np.abs(lengths[i] / np.maximum(reference, 1e-12) - 1), range(1, 21))
-                    metric(hand, "bone_ratio_change",
-                           np.abs(ratios[j] / np.maximum(reference_ratio, 1e-12) - 1), range(1, 21))
+                if j and j + 1 < len(ids):
+                    neighbours[i] = (ids[j - 1], ids[j + 1])
+        prepared.append((xyz, bones, lengths, palms, local, references, neighbours))
+    previous = [None, None]
+    for i, t in enumerate(track.timestamps_s):
+        row = {
+            "frame_index": i,
+            "source_frame_index": i + source_offset,
+            "timestamp_s": float(t),
+            "end_s": float(end_times[i]),
+            "image_status": "not_checked",
+            "hands": [],
+        }
+        for h, side in enumerate(HAND_ORDER):
+            hand = {
+                "side": side,
+                "valid": bool(track.valid[i, h]),
+                "inferred": bool(track.inferred[i, h]),
+                "reason": int(reasons[i, h]),
+                "reason_source": reason_source,
+                "segment_id": int(segment[i, h]),
+                "metrics": {},
+                "projected": None,
+                "projection_state": "not_checked",
+                "flow_state": "not_checked",
+            }
+            row["hands"].append(hand)
+            xyz, bones, lengths, palms, local, references, neighbours = prepared[h]
+            if track.valid[i, h]:
+                hand["positive_depth"] = (xyz[i, :, 2] > 0).tolist()
+                metric(hand, "bone_length", lengths[i], range(1, 21))
+                ratio = np.divide(
+                    lengths[i], palms[i], out=np.full_like(lengths[i], np.nan), where=palms[i] > 1e-12
+                )
+                metric(hand, "bone_ratio", ratio, range(1, 21), missing_reason="degenerate_palm_reference")
+                count, reference, reference_ratio = references[segment[i, h]]
+                if count >= 3:
+                    change = np.divide(
+                        lengths[i], reference, out=np.full_like(reference, np.nan), where=reference > 1e-12
+                    )
+                    ratio_change = np.divide(
+                        ratio, reference_ratio, out=np.full_like(ratio, np.nan), where=reference_ratio > 1e-12
+                    )
+                    metric(
+                        hand,
+                        "bone_change",
+                        np.abs(change - 1),
+                        range(1, 21),
+                        missing_reason="degenerate_bone_reference",
+                    )
+                    metric(
+                        hand,
+                        "bone_ratio_change",
+                        np.abs(ratio_change - 1),
+                        range(1, 21),
+                        missing_reason="degenerate_palm_or_bone_reference",
+                    )
                 inner = [k for k in range(1, 21) if PARENTS[k] > 0]
                 a, b = bones[i, np.array(inner) - 1], bones[i, PARENTS[inner] - 1]
                 den = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)
                 angles = np.degrees(np.arccos(np.clip(np.sum(a * b, axis=1) / np.maximum(den, 1e-12), -1, 1)))
                 angles[den < 1e-12] = np.nan
                 metric(hand, "joint_bend_deg", angles, PARENTS[inner])
-                if j and j + 1 < len(ids):
-                    p, q = ids[j - 1], ids[j + 1]
-                    alpha = (track.timestamps_s[i] - track.timestamps_s[p]) / (track.timestamps_s[q] - track.timestamps_s[p])
-                    scale = max(float(np.median(palms[[p, i, q]])), 1e-12)
-                    prediction = xyz[p, 0] * (1 - alpha) + xyz[q, 0] * alpha
-                    metric(hand, "wrist_residual", np.linalg.norm(xyz[i, 0] - prediction) / scale)
-                    prediction = local[p] * (1 - alpha) + local[q] * alpha
-                    metric(hand, "finger_residual", np.linalg.norm(local[i, 1:] - prediction[1:], axis=1) / scale, range(1, 21))
+                if i in neighbours:
+                    p, q = neighbours[i]
+                    alpha = (t - track.timestamps_s[p]) / (track.timestamps_s[q] - track.timestamps_s[p])
+                    scale = float(np.median(palms[[p, i, q]]))
+                    scale = scale if scale > 1e-12 else np.nan
+                    expected = xyz[p, 0] * (1 - alpha) + xyz[q, 0] * alpha
+                    metric(hand, "wrist_residual", np.linalg.norm(xyz[i, 0] - expected) / scale)
+                    expected = local[p] * (1 - alpha) + local[q] * alpha
+                    metric(
+                        hand,
+                        "finger_residual",
+                        np.linalg.norm(local[i, 1:] - expected[1:], axis=1) / scale,
+                        range(1, 21),
+                    )
                     rotations = Rotation.from_matrix(track.wrist_rotations_camera[[p, q], h])
                     expected = Slerp([0, 1], rotations)([alpha])[0]
                     actual = Rotation.from_matrix(track.wrist_rotations_camera[i, h])
                     metric(hand, "rotation_residual_deg", np.degrees((expected.inv() * actual).magnitude()))
-        previous = None
-        for i in range(n):
-            hand = rows[i]["hands"][h]
-            if not track.valid[i, h]:
-                hand["flags"].append("processing_failure" if reasons[i, h] == 6 else "annotation_gap")
-                continue
-            if (previous is not None and segment[i, h] != segment[previous, h]
-                    and epochs[i, h] == epochs[previous, h]):
-                metric(hand, "boundary_displacement", np.linalg.norm(xyz[i, 0] - xyz[previous, 0]) /
-                       max(float(palms[i]), float(palms[previous]), 1e-12))
-            previous = i
-    return rows
-
-
-def events_from_frames(source_id, rows, cfg):
-    events, active = [], {}
-    for row in rows:
-        present = set()
-        for hand in row["hands"]:
-            signals = {name: {"value": 1., "joint_indices": [], "threshold": None} for name in hand["flags"]}
+                p = previous[h]
+                if p is not None and segment[i, h] != segment[p, h] and epochs[i, h] == epochs[p, h]:
+                    metric(
+                        hand,
+                        "boundary_displacement",
+                        np.linalg.norm(xyz[i, 0] - xyz[p, 0])
+                        / (
+                            max(float(palms[i]), float(palms[p]))
+                            if max(float(palms[i]), float(palms[p])) > 1e-12
+                            else np.nan
+                        ),
+                    )
+                previous[h] = i
+            for name, definition in METRIC_DEFINITIONS.items():
+                if name not in hand["metrics"]:
+                    metric(
+                        hand,
+                        name,
+                        np.full(len(definition["elements"]), np.nan),
+                        definition["elements"],
+                        missing_reason="annotation_missing"
+                        if not track.valid[i, h]
+                        else "required_segment_or_temporal_context_unavailable",
+                    )
+            # Physical units remain tied to the source's declared scale, not inferred from plausible values.
+            hand["metrics"]["bone_length"]["unit"] = (
+                "relative_unit" if track.scale_status == "relative" else "m"
+            )
             for name, item in hand["metrics"].items():
-                threshold = cfg["thresholds"].get(name)
-                if threshold is not None and item["value"] > threshold:
-                    signals[name] = {**item, "threshold": threshold}
-            supports = corroboration(hand, signals)
-            for name, signal in signals.items():
-                key = (hand["side"], hand["segment_id"], name)
-                present.add(key)
-                event = active.get(key)
-                if event is None or event["last_frame"] != row["frame_index"] - 1:
-                    identity = f"{source_id}:{key}:{row['frame_index']}"
-                    event = {"event_id": hashlib.sha256(identity.encode()).hexdigest()[:24],
-                             "source_id": source_id, "type": name, "label": LABELS[name],
-                             "side": hand["side"], "segment_id": hand["segment_id"],
-                             "start_s": row["timestamp_s"], "first_frame": row["frame_index"],
-                             "peak_value": -1., "joint_indices": [], "threshold": signal["threshold"],
-                             "evidence": "image" if name in IMAGE_TYPES else "coordinate",
-                             "decision": "candidate", "rule_revision": cfg["rule_revision"]}
-                    events.append(event)
-                    active[key] = event
-                event.update(end_s=row["end_s"], last_frame=row["frame_index"], last_s=row["timestamp_s"])
-                if name in supports:
-                    event["corroborating_frames"] = event.get("corroborating_frames", 0) + 1
-                    examples = event.setdefault("corroboration_examples", [])
-                    if len(examples) < 3:
-                        examples.append({"frame_index": row["frame_index"], "source_frame_index": row["source_frame_index"],
-                                         "timestamp_s": row["timestamp_s"], "signals": supports[name]})
-                event["joint_indices"] = sorted(set(event["joint_indices"]) | set(signal["joint_indices"]))
-                if signal["value"] > event["peak_value"]:
-                    event.update(peak_value=signal["value"], peak_frame=row["frame_index"],
-                                 peak_source_frame=row["source_frame_index"], peak_s=row["timestamp_s"])
-        active = {k: v for k, v in active.items() if k in present}
-    return [decorate(event) for event in events]
+                item.update(
+                    coordinate_space=METRIC_DEFINITIONS[name]["coordinate_space"],
+                    scale_status=track.scale_status,
+                    scale_id=track.scale_id,
+                )
+        row.update(
+            coordinate_unit="relative_unit" if track.scale_status == "relative" else "m",
+            scale_status=track.scale_status,
+            scale_id=track.scale_id,
+        )
+        yield row
+
+
+def coordinate_frames(track, cfg, source_offset=0, break_frames=()):
+    """小窗口/预览入口；批处理使用生成器，不构造整视频 frame JSON。"""
+    return list(iter_coordinate_frames(track, cfg, source_offset, break_frames))

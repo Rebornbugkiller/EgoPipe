@@ -21,6 +21,8 @@ def run_pipeline(
 ) -> dict[str, Any]:
     from .streaming import run_lock, run_streaming
 
+    if any(s.allowed_intervals is not None for s in sessions) and not config.get("long_video", {}).get("enabled"):
+        raise ValueError("区间准入必须使用 long_video 模式，禁止退回整片标注")
     if config.get("long_video", {}).get("enabled"):
         from .long_video import run_long_video
 

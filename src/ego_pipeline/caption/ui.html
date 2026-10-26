@@ -4,18 +4,21 @@
 <title>EgoPipe · Caption 标注</title>
 <style>
 :root{font-family:system-ui,-apple-system,sans-serif;color:#18312c;background:#f4f7f5;color-scheme:light}*{box-sizing:border-box}body{margin:0;padding:24px}header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}h1{font-size:25px;margin:0 0 8px}p{margin:7px 0;color:#63756f;font-size:14px}button,input,select,textarea{font:inherit}button,.download{border:1px solid #cfdbd5;border-radius:7px;background:white;color:#18312c;padding:8px 12px;cursor:pointer;text-decoration:none;font-size:13px}button:hover,.download:hover{background:#e8f1eb}button:disabled{opacity:.4;cursor:default}.primary{background:#186044;color:white;border-color:#186044}.primary:hover{background:#104e36}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.layout{display:grid;grid-template-columns:minmax(300px,1fr) minmax(380px,1.08fr);gap:20px}.panel{background:white;border:1px solid #dce5df;border-radius:12px;padding:18px;min-width:0}video{width:100%;max-height:48vh;background:#11201a;border-radius:8px}#message{padding:10px 14px;background:#e8f1eb;border-radius:7px;margin-bottom:14px;white-space:pre-wrap}#message.error{background:#fff0ed;color:#9d3029}#message:empty{display:none}#progress{font-size:13px;color:#63756f}#sources{max-width:440px;min-width:200px}select,input,textarea{border:1px solid #cbd8d0;border-radius:6px;padding:8px;background:white}textarea{width:100%;min-height:115px;line-height:1.5;resize:vertical}label{font-size:13px;display:block;margin:10px 0 5px}.numbers{display:grid;grid-template-columns:1fr 1fr;gap:12px}.numbers input{width:100%}#segments{list-style:none;padding:0;max-height:52vh;overflow:auto;margin:14px 0}.segment{padding:10px 12px;border:1px solid #e0e7e2;border-radius:8px;margin-bottom:7px;cursor:pointer}.segment.active{border-color:#277955;background:#edf6f0}.segment .meta{font-size:12px;color:#63756f;margin-bottom:4px}.segment .caption{font-size:14px;line-height:1.4;overflow-wrap:anywhere}.badge{font-size:12px;padding:3px 7px;background:#edf2ef;border-radius:4px}.hint{font-size:12px;color:#63756f}#timeline{display:flex;height:28px;background:#edf2ef;border-radius:5px;position:relative;overflow:hidden;margin-top:12px}#timeline button{position:absolute;height:100%;padding:0;min-width:3px;border-radius:0;background:#c0ddca;border:1px solid white}#timeline button.active{background:#3b8d62}#editor[hidden],#empty[hidden]{display:none}#history{max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap;margin-top:10px}.destructive{color:#a23d32}#reviewer{max-width:190px}#position{font-variant-numeric:tabular-nums}details{margin-top:15px}@media(max-width:850px){body{padding:14px}.layout{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column}#segments{max-height:35vh}}
+.segment.playing{background:#e8f3fb;box-shadow:inset 4px 0 #267ca8}.segment.playing .meta::after{content:' · 正在播放';color:#176b98;font-weight:600}#timeline button.playing{background:#267ca8;z-index:1}#timeline button.active{outline:2px solid #277955;outline-offset:-2px}.playback-controls{margin-top:10px}.playback-controls label{display:inline-flex;align-items:center;gap:6px;margin:0}.playback-controls select{padding:5px 7px}.playback-controls input{margin:0}
+.atomic-action{color:#b42318;font-weight:750}.action-toggle{display:inline-flex;align-items:center;gap:5px;margin:0 0 0 auto}.caption-preview{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6;border-left:3px solid #d8e5de;background:#f6f9f7;padding:9px 12px;margin-top:8px}.caption-preview:empty{display:none}
 </style></head>
 <body>
 <header><div><h1>Caption 标注</h1><p>按动作看视频，核对英文描述和起止时间。</p></div><div class="toolbar"><select id="sources" aria-label="选择视频"><option>加载中…</option></select><button id="refresh">刷新结果</button><a id="current-run" class="download" href="/caption/" hidden>返回当前批次</a></div></header>
 <div id="message" role="status"></div><div id="progress"></div>
 <div class="layout" style="margin-top:14px">
-<section class="panel"><video id="video" controls preload="metadata"></video><div id="timeline" aria-label="动作时间轴"></div><p id="position">播放时间 —</p><p class="hint">时间字段使用源视频时间戳；播放器从视频起点开始计时。模型结果均需人工复核。</p>
+<section class="panel"><video id="video" controls preload="metadata"></video><div id="timeline" aria-label="动作时间轴"></div><div class="toolbar playback-controls"><label><input id="followPlayback" type="checkbox" checked>跟随播放（自动滚动）</label><label for="playbackRate">倍速<select id="playbackRate"><option value="1" selected>1× 正常</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label for="playbackQuality">画质<select id="playbackQuality"><option value="preview" selected>流畅预览</option><option value="original">原画</option></select></label></div><p id="media-status" class="hint" role="status"></p><p id="position">播放时间 —</p><p class="hint">蓝色表示正在播放的动作，绿色框表示正在编辑的动作。时间字段使用源视频时间戳；播放器从视频起点开始计时。模型结果均需人工复核。</p>
 <div class="toolbar"><button id="add">新增动作</button><button id="history-button">修订历史</button><a id="raw-export" class="download">导出模型原始结果</a><a id="reviewed-export" class="download">导出已保存修订</a></div><pre id="history" hidden></pre>
 </section>
-<section class="panel"><div class="toolbar"><strong id="count">动作列表</strong><span id="revision" class="badge">尚未加载</span><span id="dirty" class="hint"></span></div>
+<section class="panel"><div class="toolbar"><strong id="count">动作列表</strong><span id="revision" class="badge">尚未加载</span><span id="dirty" class="hint"></span><label class="action-toggle"><input id="highlightActions" type="checkbox" checked>动作词标红</label></div>
 <ul id="segments"></ul><p id="empty" hidden>当前没有动作段。可以新增遗漏动作；没有动作不等于视频已通过语义验收。</p>
 <div id="editor" hidden><div class="numbers"><div><label for="start">起点（源时间 / 秒）</label><input id="start" type="number" step="0.001"></div><div><label for="end">终点（源时间 / 秒）</label><input id="end" type="number" step="0.001"></div></div>
 <label for="caption">英文动作描述</label><textarea id="caption" lang="en" placeholder="The right hand picks up the cup…"></textarea>
+<div id="action-preview" class="caption-preview" aria-label="动作高亮预览"></div><p class="hint">红色粗体突出常见动作词组，方便扫读。</p>
 <p id="reasons" class="hint"></p><div class="toolbar"><button id="play">播放本段</button><button id="accept">接受</button><button id="reject" class="destructive">拒绝</button><button id="split">在播放位置拆分</button><button id="merge">与下一段合并</button><button id="remove" class="destructive">删除</button></div></div>
 <div class="toolbar" style="margin-top:20px"><input id="reviewer" aria-label="复核人" placeholder="复核人"><button id="save" class="primary">保存人工修订</button></div><p class="hint">原模型文件保留。保存包含整个动作列表，旧页面或旧模型版本不能覆盖新修订。</p>
 </section></div>
@@ -24,54 +27,175 @@
 const $ = id => document.getElementById(id);
 const labels={unreviewed:'待复核',accepted:'已接受',edited:'已修改',rejected:'已拒绝'};
 const initialParams=new URLSearchParams(location.search);
-const state={token:null,sid:null,runId:null,requestedRun:initialParams.get('run'),readOnly:false,canPlay:false,result:null,segments:[],revision:0,selected:-1,dirty:false,stopAt:null};
+const state={token:null,sid:null,runId:null,requestedRun:initialParams.get('run'),readOnly:false,canPlay:false,result:null,segments:[],revision:0,selected:-1,playingIndex:-1,dirty:false,stopAt:null,loadGeneration:0,mediaGeneration:0,mediaTicket:0,mediaKind:null,playWhenReady:false,pendingMediaTime:null};
 function runQuery(){return state.requestedRun?'&run='+encodeURIComponent(state.requestedRun):'';}
 function bounds(){return state.result?.source.requested_interval||state.result?.source;}
 $('current-run').hidden=!state.requestedRun;
 const video=$('video');
+let playbackFrame=null,previewTimer=null;
+// 只生成显示范围，不改 Caption 文本或人工复核状态。
+const actionForms={pick:'picks picked picking',put:'puts putting',take:'takes took taken taking',set:'sets setting',open:'opens opened opening',close:'closes closed closing',insert:'inserts inserted inserting',remove:'removes removed removing',hold:'holds held holding',grasp:'grasps grasped grasping',grip:'grips gripped gripping',grab:'grabs grabbed grabbing',pinch:'pinches pinched pinching',release:'releases released releasing',lift:'lifts lifted lifting',lower:'lowers lowered lowering',raise:'raises raised raising',place:'places placed placing',move:'moves moved moving',reach:'reaches reached reaching',align:'aligns aligned aligning',adjust:'adjusts adjusted adjusting',position:'positions positioned positioning',reposition:'repositions repositioned repositioning',rotate:'rotates rotated rotating',turn:'turns turned turning',twist:'twists twisted twisting',push:'pushes pushed pushing',pull:'pulls pulled pulling',press:'presses pressed pressing',slide:'slides slid sliding',attach:'attaches attached attaching',detach:'detaches detached detaching',connect:'connects connected connecting',disconnect:'disconnects disconnected disconnecting',plug:'plugs plugged plugging',unplug:'unplugs unplugged unplugging',screw:'screws screwed screwing',unscrew:'unscrews unscrewed unscrewing',tighten:'tightens tightened tightening',loosen:'loosens loosened loosening',peel:'peels peeled peeling',tear:'tears tore torn tearing',rip:'rips ripped ripping',cut:'cuts cutting',slice:'slices sliced slicing',chop:'chops chopped chopping',fold:'folds folded folding',unfold:'unfolds unfolded unfolding',bend:'bends bent bending',straighten:'straightens straightened straightening',squeeze:'squeezes squeezed squeezing',stretch:'stretches stretched stretching',spread:'spreads spreading',pour:'pours poured pouring',fill:'fills filled filling',empty:'empties emptied emptying',stir:'stirs stirred stirring',mix:'mixes mixed mixing',shake:'shakes shook shaken shaking',roll:'rolls rolled rolling',knead:'kneads kneaded kneading',wipe:'wipes wiped wiping',wash:'washes washed washing',rinse:'rinses rinsed rinsing',scrub:'scrubs scrubbed scrubbing',rub:'rubs rubbed rubbing',brush:'brushes brushed brushing',stack:'stacks stacked stacking',unstack:'unstacks unstacked unstacking',transfer:'transfers transferred transferring',arrange:'arranges arranged arranging',sort:'sorts sorted sorting',separate:'separates separated separating',combine:'combines combined combining',wrap:'wraps wrapped wrapping',unwrap:'unwraps unwrapped unwrapping',pack:'packs packed packing',unpack:'unpacks unpacked unpacking',cover:'covers covered covering',uncover:'uncovers uncovered uncovering',flip:'flips flipped flipping',tap:'taps tapped tapping',touch:'touches touched touching',pat:'pats patted patting',thread:'threads threaded threading',tie:'ties tied tying',untie:'unties untied untying',clip:'clips clipped clipping',unclip:'unclips unclipped unclipping',fasten:'fastens fastened fastening',unfasten:'unfastens unfastened unfastening',secure:'secures secured securing',rest:'rests rested resting'};
+Object.assign(actionForms,{guide:'guides guided guiding',examine:'examines examined examining'});
+const actionWords=new Map(Object.entries(actionForms).flatMap(([base,forms])=>[base,...forms.split(' ')].map(word=>[word,base])));
+const actionNounModifiers=new Set('open closed empty full small big large long short flat thick thin red black white blue green metal plastic wooden cardboard first second stacked folded'.split(' '));
+const actionParticles={pick:['up'],put:['down','aside','back','away','on','off','together'],take:['out','off','apart','away','back'],set:['down','aside','back','up'],press:['down'],push:['down','in','out','up'],pull:['out','off','apart','up','down'],peel:['back','off','away'],tear:['off','along','open','apart'],rip:['off','open','apart'],reach:['down','out','up','over'],place:['down','aside','back'],turn:['over','on','off'],screw:['in','on'],slide:['in','out','down','up'],fold:['up','down','over'],lift:['up'],lower:['down']};
+function actionRanges(text){
+  const words=Array.from(text.matchAll(/[A-Za-z]+(?:['’][A-Za-z]+)?/g),m=>({word:m[0].toLowerCase(),start:m.index,end:m.index+m[0].length})),ranges=[];
+  words.forEach((token,i)=>{
+    const base=actionWords.get(token.word),previous=words[i-1]?.word,next=words[i+1]?.word;if(!base)return;
+    // opening / place / set / turn 等也可作名词，过滤常见名词用法。
+    if(token.word==='opening'&&(next==='of'||['a','an','the','this','that'].includes(previous)))return;
+    if((token.word==='place'&&['in','into','of'].includes(previous))||(token.word==='set'&&next==='of')||(token.word==='turn'&&['in','a','the'].includes(previous)))return;
+    let nounContext=false;
+    for(let j=i-1;j>=Math.max(0,i-4);j--){if(['a','an','the','its','their'].includes(words[j].word)){nounContext=true;break;}if(!actionNounModifiers.has(words[j].word))break;}
+    if(['position','place','stack','set','grip','hold','grab','pinch','cut','slice','tear','fold','roll','cover','brush','thread','clip','rest','turn','twist','push','pull','press','lift','move','touch','open','empty','close','secure'].includes(token.word)&&nounContext)return;
+    if(['closed','opened','inserted','stacked'].includes(token.word)&&['a','an','the'].includes(previous))return;
+    let end=token.end,particle=-1;const allowed=actionParticles[base]||[];
+    for(let j=i+1;j<Math.min(words.length,i+7);j++){
+      if(/[.!?;,:\n]/.test(text.slice(words[j-1].end,words[j].start))||['and','while','before','after','then','to'].includes(words[j].word)||actionWords.has(words[j].word))break;
+      if(allowed.includes(words[j].word)){particle=j;break;}
+    }
+    if(base==='set'&&particle<0)return;
+    let particleEnd=particle;
+    while(particleEnd>=0&&particleEnd+1<words.length&&allowed.includes(words[particleEnd+1].word)&&/^\s+$/.test(text.slice(words[particleEnd].end,words[particleEnd+1].start)))particleEnd++;
+    if(particle===i+1)end=words[particleEnd].end;
+    const start=['not','never'].includes(previous)?words[i-1].start:token.start;
+    ranges.push([start,end]);if(particle>i+1)ranges.push([words[particle].start,words[particleEnd].end]);
+  });
+  ranges.sort((a,b)=>a[0]-b[0]);return ranges.reduce((merged,range)=>{const last=merged[merged.length-1];if(last&&range[0]<=last[1])last[1]=Math.max(last[1],range[1]);else merged.push([...range]);return merged;},[]);
+}
+function renderCaption(element,text){
+  if(!element)return;element.replaceChildren();if(!$('highlightActions').checked){element.textContent=text;return;}
+  let offset=0;for(const [start,end] of actionRanges(text)){
+    if(start>offset)element.append(document.createTextNode(text.slice(offset,start)));
+    const action=document.createElement('strong');action.className='atomic-action';action.textContent=text.slice(start,end);element.append(action);offset=end;
+  }if(offset<text.length)element.append(document.createTextNode(text.slice(offset)));
+}
+function updateActionHighlights(){
+  const list=$('segments'),scroll=list.scrollTop;
+  state.segments.forEach((segment,i)=>renderCaption(list.children[i]?.children[1],segment.caption));
+  renderCaption($('action-preview'),state.segments[state.selected]?.caption||'');list.scrollTop=scroll;
+}
 function message(text,error=false){$('message').textContent=text;$('message').classList.toggle('error',error);}
 async function api(path,options={}){const response=await fetch('/caption/api/'+path,options);const value=await response.json();if(!response.ok){const error=new Error(value.error||'请求失败');error.status=response.status;throw error;}return value;}
 function changed(){state.dirty=true;$('dirty').textContent='有未保存修改';}
-function sourceTime(){return (state.result?.source.start_s||0)+video.currentTime;}
-function select(index,seek=false){state.selected=index;render();if(seek&&state.result&&index>=0){video.currentTime=Math.max(0,state.segments[index].start_s-state.result.source.start_s);}}
+function sourceTime(){return (state.result?.source.start_s||0)+(state.pendingMediaTime??video.currentTime);}
+function seekMedia(time){if(state.pendingMediaTime!==null)state.pendingMediaTime=time;else video.currentTime=time;}
+function mediaQuery(){return 'id='+encodeURIComponent(state.sid)+'&version='+encodeURIComponent(state.result.result_version)+runQuery();}
+function clearPreviewTimer(){if(previewTimer!==null){clearTimeout(previewTimer);previewTimer=null;}}
+async function configureMedia(time=video.currentTime,resume=false){
+  const generation=++state.mediaGeneration;clearPreviewTimer();
+  const original='/caption/api/media?'+mediaQuery()+'&quality=original';let retries=0;
+  const apply=(url,kind,at,playing)=>{
+    if(generation!==state.mediaGeneration)return;const ticket=++state.mediaTicket;
+    video.onloadedmetadata=null;video.onerror=null;video.pause();cancelPlaybackFrame();state.pendingMediaTime=at;state.mediaKind=kind;state.playWhenReady=playing;
+    const current=()=>generation===state.mediaGeneration&&ticket===state.mediaTicket;
+    video.onloadedmetadata=()=>{if(!current())return;video.currentTime=state.pendingMediaTime??at;state.pendingMediaTime=null;video.playbackRate=Number($('playbackRate').value);updatePlayback({force:true});if(state.playWhenReady){state.playWhenReady=false;video.play().catch(e=>message('请点击播放继续。'+e.message,true));}};
+    video.onerror=()=>{
+      if(!current())return;
+      if(kind==='preview'){
+        const nextTime=state.pendingMediaTime??video.currentTime,nextPlaying=state.playWhenReady||!video.paused;
+        $('media-status').textContent='流畅预览播放失败，已切回原画。';apply(original,'original',nextTime,nextPlaying);
+      }else{state.playWhenReady=false;$('media-status').textContent='原画暂时无法播放，请刷新结果或检查连接。';message('视频加载失败，请刷新结果或检查连接。',true);}
+    };video.src=url;
+  };
+  if($('playbackQuality').value==='original'){$('media-status').textContent='原画：带宽不足时会缓冲，可切回流畅预览。';apply(original,'original',time,resume);return;}
+  // 缓存尚未就绪时仍有可播放的媒体，不能把播放器空置到整片编码完成。
+  $('media-status').textContent='正在检查流畅预览，暂用原画播放。';apply(original,'original',time,resume);
+  const poll=async()=>{
+    try{const value=await api('playback?'+mediaQuery());if(generation!==state.mediaGeneration)return;
+      retries=0;
+      if(value.state==='ready'){
+        if(!value.preview_url){$('media-status').textContent='预览地址暂不可用，继续用原画播放。';return;}
+        const nextTime=state.pendingMediaTime??video.currentTime,nextPlaying=state.pendingMediaTime!==null?state.playWhenReady:!video.paused;
+        $('media-status').textContent='流畅预览 · 720p · 无声 · 保留原帧率和源时间；核对细节或声音可切原画。';apply(value.preview_url,'preview',nextTime,nextPlaying);
+      }else if(value.state==='failed'){$('media-status').textContent='流畅预览生成失败，继续用原画播放。'+(value.error||'');}
+      else{$('media-status').textContent=`流畅预览${value.queued||value.queue_full?'排队中':'生成中'}，暂用原画播放；就绪后自动切换。`;previewTimer=setTimeout(poll,Math.max(1,Number(value.retry_after_s)||2)*1000);}
+    }catch(error){if(generation!==state.mediaGeneration)return;$('media-status').textContent='流畅预览暂不可用，继续用原画播放。'+error.message;if(error.status!==409&&++retries<=3)previewTimer=setTimeout(poll,Math.min(8,2**retries)*1000);}
+  };await poll();
+}
+function segmentAt(timestamp){
+  let index=-1,latestStart=-Infinity;
+  state.segments.forEach((segment,i)=>{
+    // 重叠时取最近开始的一段；同一起点按列表顺序，区间末端不包含在内。
+    if(Number.isFinite(segment.start_s)&&Number.isFinite(segment.end_s)&&segment.start_s<=timestamp&&timestamp<segment.end_s&&segment.start_s>latestStart){index=i;latestStart=segment.start_s;}
+  });
+  return index;
+}
+function revealPlayingSegment(index){
+  const list=$('segments'),row=list.children[index];if(!row)return;
+  const listRect=list.getBoundingClientRect(),rowRect=row.getBoundingClientRect();
+  const top=rowRect.top-listRect.top+list.scrollTop-list.clientTop,bottom=top+rowRect.height;
+  if(top<list.scrollTop||rowRect.height>list.clientHeight)list.scrollTop=Math.max(0,top);
+  else if(bottom>list.scrollTop+list.clientHeight)list.scrollTop=Math.max(0,bottom-list.clientHeight);
+}
+function updatePlayback({scroll=true,force=false}={}){
+  const time=sourceTime(),index=state.result&&state.canPlay?segmentAt(time):-1,previous=state.playingIndex;
+  state.playingIndex=index;
+  const position=state.result&&state.canPlay?`播放位置：源时间 ${time.toFixed(3)} 秒 · ${index<0?'当前无动作段':`动作 ${index+1} / ${state.segments.length}`}`:'播放位置：暂无可播放视频';
+  if($('position').textContent!==position)$('position').textContent=position;
+  if(state.stopAt!==null&&time>=state.stopAt){state.stopAt=null;video.pause();}
+  if(previous===index&&!force)return;
+  const mark=(i,playing)=>{
+    const row=$('segments').children[i],bar=$('timeline').children[i];
+    for(const element of [row,bar])if(element){element.classList.toggle('playing',playing);if(playing)element.setAttribute('aria-current','true');else element.removeAttribute('aria-current');}
+  };
+  if(force)for(let i=0;i<state.segments.length;i++)mark(i,i===index);
+  else{mark(previous,false);mark(index,true);}
+  if(scroll&&index>=0&&$('followPlayback').checked)revealPlayingSegment(index);
+}
+function cancelPlaybackFrame(){if(playbackFrame!==null){cancelAnimationFrame(playbackFrame);playbackFrame=null;}}
+function playbackTick(){playbackFrame=null;updatePlayback();if(!video.paused&&!video.ended)playbackFrame=requestAnimationFrame(playbackTick);}
+function resetMedia(){state.mediaGeneration++;state.mediaTicket++;clearPreviewTimer();video.onloadedmetadata=null;video.onerror=null;video.pause();cancelPlaybackFrame();state.pendingMediaTime=null;state.mediaKind=null;state.playWhenReady=false;state.stopAt=null;state.playingIndex=-1;video.removeAttribute('src');video.load();$('media-status').textContent='';}
+function select(index,seek=false){state.selected=index;render();if(seek&&state.result&&index>=0){seekMedia(Math.max(0,state.segments[index].start_s-state.result.source.start_s));updatePlayback();}}
 function render(){
   const rows=$('segments'),timeline=$('timeline');rows.replaceChildren();timeline.replaceChildren();
   $('count').textContent=`动作列表 · ${state.segments.length} 段`;$('revision').textContent=`修订 ${state.revision}`;
   $('empty').hidden=state.segments.length!==0;$('editor').hidden=state.selected<0||!state.segments[state.selected];
   state.segments.forEach((s,i)=>{const item=document.createElement('li');item.className='segment'+(i===state.selected?' active':'');
     const meta=document.createElement('div');meta.className='meta';meta.textContent=`${s.start_s.toFixed(3)} – ${s.end_s.toFixed(3)} 秒 · ${labels[s.review_status]||'待复核'}`;
-    const text=document.createElement('div');text.className='caption';text.textContent=s.caption;item.append(meta,text);item.onclick=()=>select(i,true);rows.append(item);
+    const text=document.createElement('div');text.className='caption';renderCaption(text,s.caption);item.append(meta,text);item.onclick=()=>select(i,true);rows.append(item);
     const bar=document.createElement('button');const source=bounds();bar.style.left=`${100*(s.start_s-source.start_s)/(source.end_s-source.start_s)}%`;bar.style.width=`${100*(s.end_s-s.start_s)/(source.end_s-source.start_s)}%`;bar.title=`${meta.textContent} ${s.caption}`;bar.classList.toggle('active',i===state.selected);bar.onclick=()=>select(i,true);timeline.append(bar);
   });
   const s=state.segments[state.selected];if(s){$('start').value=s.start_s;$('end').value=s.end_s;$('caption').value=s.caption;$('reasons').textContent=(s.review_reasons||[]).join('；');}
+  renderCaption($('action-preview'),s?.caption||'');
   $('merge').disabled=state.selected<0||state.selected>=state.segments.length-1;
   for(const id of ['save','add','start','end','caption','accept','reject','split','merge','remove'])$(id).disabled=!state.result||state.readOnly;
   $('merge').disabled=state.readOnly||state.selected<0||state.selected>=state.segments.length-1;
   $('play').disabled=!state.canPlay;
+  updatePlayback({scroll:false,force:true});
 }
 async function refresh(){
   const batch=await api('batch?'+runQuery().replace(/^&/,''));state.token=batch.csrf_token;$('progress').textContent=`批次：${batch.run_id||'暂无'} · 状态：${batch.status||'未知'} · ${batch.sessions.length} 条视频`;
   const selectBox=$('sources');selectBox.replaceChildren();
   for(const row of batch.sessions){const option=document.createElement('option');option.value=row.session_id;option.textContent=`${row.session_id} · ${row.status||'等待中'}`;option.disabled=!row.ready;selectBox.append(option);}
   const sid=batch.sessions.find(s=>s.session_id===state.sid&&s.ready)?.session_id||batch.sessions.find(s=>s.ready)?.session_id;
-  if(sid){selectBox.value=sid;await load(sid);}else{state.result=null;state.segments=[];state.selected=-1;render();message('尚无可复核的结果。标注任务完成窗口后刷新此页。');}
+  if(sid){selectBox.value=sid;await load(sid);}else{state.loadGeneration++;resetMedia();state.canPlay=false;state.result=null;state.segments=[];state.selected=-1;state.dirty=false;$('dirty').textContent='';render();message('尚无可复核的结果。标注任务完成窗口后刷新此页。');}
 }
 async function load(sid){
-  const value=await api('source?id='+encodeURIComponent(sid)+runQuery());state.sid=sid;state.runId=value.run_id;state.readOnly=value.read_only;state.canPlay=value.can_play;state.result=value.result;state.segments=value.review.segments;state.revision=value.review.revision;state.dirty=false;state.stopAt=null;$('dirty').textContent='';
-  if(state.canPlay){video.src='/caption/api/media?id='+encodeURIComponent(sid)+'&version='+encodeURIComponent(state.result.result_version)+runQuery();video.onloadedmetadata=()=>{const start=state.segments[0]?.start_s??bounds().start_s;video.currentTime=Math.max(0,start-state.result.source.start_s);};}else{video.removeAttribute('src');video.load();}
+  const generation=++state.loadGeneration;resetMedia();state.canPlay=false;state.result=null;state.segments=[];state.selected=-1;state.dirty=false;$('dirty').textContent='';render();
+  let value;try{value=await api('source?id='+encodeURIComponent(sid)+runQuery());}catch(error){if(generation!==state.loadGeneration)return;throw error;}if(generation!==state.loadGeneration)return;state.sid=sid;state.runId=value.run_id;state.readOnly=value.read_only;state.canPlay=value.can_play;state.result=value.result;state.segments=value.review.segments;state.revision=value.review.revision;
+  if(state.canPlay){const start=state.segments[0]?.start_s??bounds().start_s;configureMedia(Math.max(0,start-state.result.source.start_s));}
   $('raw-export').href='/caption/api/export?id='+encodeURIComponent(sid)+'&mode=raw'+runQuery();$('reviewed-export').href='/caption/api/export?id='+encodeURIComponent(sid)+'&mode=reviewed'+runQuery();$('raw-export').hidden=!state.canPlay;$('reviewed-export').hidden=!state.canPlay;$('history').hidden=true;
   select(state.segments.length?0:-1);const range=bounds();message(`批次 ${state.runId} · 模型 ${state.result.result_version.slice(0,12)} · 结果：${state.result.status}。`+(state.canPlay?` 标注范围 ${range.start_s.toFixed(3)} – ${range.end_s.toFixed(3)} 秒；视频原点 ${state.result.source.start_s.toFixed(3)} 秒。`:' 索引或源指纹未完成，报告仅供查看。')+(state.readOnly?' 当前为只读视图。':'')+(state.result.error?'\n'+state.result.error:''));
 }
 function guard(){return !state.dirty||confirm('有未保存修改，确定离开当前结果吗？');}
 $('refresh').onclick=()=>{if(guard())refresh().catch(e=>message(e.message,true));};
 $('sources').onchange=()=>{const sid=$('sources').value;if(guard())load(sid).catch(e=>message(e.message,true));else $('sources').value=state.sid;};
-for(const [id,field] of [['start','start_s'],['end','end_s'],['caption','caption']]){$(id).oninput=()=>{const s=state.segments[state.selected];if(!s)return;s[field]=field==='caption'?$(id).value:Number($(id).value);s.review_status='edited';changed();};$(id).onchange=()=>render();}
+for(const [id,field] of [['start','start_s'],['end','end_s'],['caption','caption']]){$(id).oninput=()=>{const s=state.segments[state.selected];if(!s)return;s[field]=field==='caption'?$(id).value:Number($(id).value);s.review_status='edited';changed();if(field==='caption'){renderCaption($('segments').children[state.selected]?.children[1],s.caption);renderCaption($('action-preview'),s.caption);}};$(id).onchange=()=>render();}
+$('highlightActions').onchange=()=>updateActionHighlights();
 $('accept').onclick=()=>{state.segments[state.selected].review_status='accepted';changed();render();};
 $('reject').onclick=()=>{state.segments[state.selected].review_status='rejected';changed();render();};
-$('play').onclick=()=>{const s=state.segments[state.selected];if(!s)return;video.currentTime=Math.max(0,s.start_s-state.result.source.start_s);state.stopAt=s.end_s;video.play().catch(e=>message(e.message,true));};
-video.ontimeupdate=()=>{$('position').textContent=`播放位置：源时间 ${sourceTime().toFixed(3)} 秒`;if(state.stopAt!==null&&sourceTime()>=state.stopAt){video.pause();state.stopAt=null;}};
-video.onseeking=()=>{};
-video.onerror=()=>message('视频暂不可播放，请核对源文件是否仍可访问、内容是否改变。',true);
+$('play').onclick=()=>{const s=state.segments[state.selected];if(!s)return;seekMedia(Math.max(0,s.start_s-state.result.source.start_s));state.stopAt=s.end_s;if(state.pendingMediaTime!==null){state.playWhenReady=true;return;}video.play().catch(e=>message(e.message,true));};
+video.ontimeupdate=()=>updatePlayback();
+video.onseeking=()=>updatePlayback();
+video.onseeked=()=>updatePlayback();
+video.onplay=()=>{cancelPlaybackFrame();updatePlayback();playbackFrame=requestAnimationFrame(playbackTick);};
+video.onpause=()=>{cancelPlaybackFrame();updatePlayback();};
+video.onended=()=>{cancelPlaybackFrame();updatePlayback();};
+$('followPlayback').onchange=()=>{if($('followPlayback').checked)updatePlayback({force:true});};
+$('playbackRate').onchange=()=>{const rate=Number($('playbackRate').value);if([1,1.5,2].includes(rate))video.playbackRate=rate;};
+$('playbackQuality').onchange=()=>{if(state.result&&state.canPlay)configureMedia(sourceTime()-state.result.source.start_s,!video.paused);};
 $('add').onclick=()=>{if(!state.result||state.readOnly)return;const source=bounds();const start=Math.min(Math.max(sourceTime(),source.start_s),Math.max(source.start_s,source.end_s-.001));state.segments.push({id:'manual-'+crypto.randomUUID(),start_s:start,end_s:Math.min(start+1,source.end_s),caption:'',review_status:'edited',review_required:false,review_reasons:[],source_windows:[]});changed();select(state.segments.length-1);$('caption').focus();};
 $('remove').onclick=()=>{state.segments.splice(state.selected,1);changed();select(Math.min(state.selected,state.segments.length-1));};
 $('split').onclick=()=>{const s=state.segments[state.selected],at=sourceTime();if(!(s.start_s<at&&at<s.end_s)){message('请先把播放位置移到当前动作段内部。',true);return;}const second=structuredClone(s);second.id='manual-'+crypto.randomUUID();second.start_s=at;second.review_status='edited';s.end_s=at;s.review_status='edited';state.segments.splice(state.selected+1,0,second);changed();render();};
@@ -79,6 +203,6 @@ $('merge').onclick=()=>{const s=state.segments[state.selected],next=state.segmen
 $('save').onclick=async()=>{if(!state.result)return;try{const value=await api('review',{method:'POST',headers:{'Content-Type':'application/json','X-Caption-CSRF':state.token},body:JSON.stringify({session_id:state.sid,run_id:state.runId,result_version:state.result.result_version,expected_revision:state.revision,segments:state.segments,reviewer:$('reviewer').value})});state.segments=value.segments;state.revision=value.revision;state.dirty=false;$('dirty').textContent='';render();message('人工修订已保存，模型原始结果保留。');}catch(e){message((e.status===409?'保存冲突：本地修改仍保留，请先复制需要保留的文字，再刷新结果。\n':'')+e.message,true);}};
 $('history-button').onclick=async()=>{if(!state.sid)return;try{const rows=await api('history?id='+encodeURIComponent(state.sid));$('history').textContent=rows.map(r=>`${new Date(r.created_at*1000).toLocaleString()} · ${r.reviewer} · 修订 ${r.revision} · ${r.segments.length} 段 · 模型 ${r.result_version}\n${r.segments.map(s=>`  ${s.start_s.toFixed(3)} – ${s.end_s.toFixed(3)} · ${labels[s.review_status]||s.review_status} · ${s.caption}`).join('\n')}`).join('\n\n')||'尚无人工修订';$('history').hidden=!$('history').hidden;}catch(e){message(e.message,true);}};
 window.addEventListener('beforeunload',event=>{if(state.dirty){event.preventDefault();event.returnValue='';}});
-window.addEventListener('message',event=>{if(event.origin===location.origin&&event.data?.type==='caption-pause')video.pause();});
+window.addEventListener('message',event=>{if(event.origin===location.origin&&event.data?.type==='caption-pause'){state.playWhenReady=false;video.pause();}});
 render();refresh().catch(e=>message(e.message,true));
 </script></body></html>

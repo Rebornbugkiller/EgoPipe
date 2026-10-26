@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -37,15 +38,21 @@ class Session:
     imported_camera_path: str | None = None
     imported_hands_path: str | None = None
     tags: list[str] = field(default_factory=list)
+    allowed_intervals: list[dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.session_id):
             raise ValueError("session_id 只能包含字母、数字、下划线、短横线和点，最长 128 字符")
         if self.imu_path and not self.right_video_path:
             raise ValueError("v0.1 的 IMU 路线要求双目视频；纯单目 IMU 请先移除 imu_path")
+        if self.allowed_intervals is not None:
+            validate_allowed_intervals(self.allowed_intervals)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        if self.allowed_intervals is None:
+            value.pop("allowed_intervals")
+        return value
 
     def fingerprints(self) -> dict[str, str]:
         return {
@@ -53,6 +60,32 @@ class Session:
             for key, value in asdict(self).items()
             if key.endswith("_path") and value is not None
         }
+
+
+def validate_allowed_intervals(intervals: Any) -> None:
+    """白名单必须有序且不重叠；源帧与 PTS 的对应关系在索引后再次核对。"""
+    if not isinstance(intervals, list) or not intervals:
+        raise ValueError("allowed_intervals 必须是非空区间白名单")
+    previous_time, previous_frame, seen = -math.inf, -1, set()
+    for interval in intervals:
+        if not isinstance(interval, dict):
+            raise ValueError("获准区间必须是对象")
+        identifier = interval.get("interval_id")
+        if not isinstance(identifier, str) or not identifier or identifier in seen:
+            raise ValueError("获准区间 interval_id 必须非空且唯一")
+        seen.add(identifier)
+        start, end = interval.get("start_s"), interval.get("end_s")
+        frames = interval.get("source_frame_range")
+        if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                for v in (start, end)) or start < previous_time or end <= start
+                or not isinstance(frames, list) or len(frames) != 2
+                or any(type(v) is not int for v in frames)
+                or frames[0] < max(0, previous_frame) or frames[1] <= frames[0]):
+            raise ValueError("获准区间须为有序、不重叠的有限原 PTS 和源帧区间")
+        if "entry_id" in interval and (not isinstance(interval["entry_id"], str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", interval["entry_id"])):
+            raise ValueError("获准区间 entry_id 无效")
+        previous_time, previous_frame = end, frames[1]
 
 
 def read_sessions(path: str | Path) -> list[Session]:

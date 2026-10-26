@@ -1,14 +1,7 @@
-# 规则未经人工校准，仅生成复核候选；不修改或自动筛除源数据。
+# 计算方法参数；不包含质量阈值、等级或自动 mask。
 max_image_frames: null
 max_gap_s: 0.2
-rule_revision: uncalibrated-v2
-thresholds:
-  bone_change: 0.15
-  bone_ratio_change: 0.15
-  joint_bend_deg: 165.0
-  wrist_residual: 0.15
-  finger_residual: 0.15
-  rotation_residual_deg: 20.0
-  boundary_displacement: 2.0
-  flow_residual: 0.2
-  freeze_motion: 0.15
+flow_fb_px: 1.5
+flow_min_eigenvalue: 0.0001
+min_projection_span_px: 20.0
+row_group_size: 4096

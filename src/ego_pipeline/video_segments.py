@@ -7,6 +7,7 @@ import copy
 import math
 from typing import Any
 
+from .contracts import digest, validate_allowed_intervals
 from .media import VideoError, _validate_timestamps
 
 
@@ -66,12 +67,31 @@ def _segment(index: dict[str, Any], start: int, end: int, segment_id: str, depth
 
 def plan_video_segments(
     index: dict[str, Any], *, target_s: float = 120, max_s: float = 300,
+    allowed_intervals: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """从首帧起按真实时间切片，每帧恰好属于一段，短尾段也保留。"""
     target_s, max_s = _positive(target_s, "target_s"), _positive(max_s, "max_s")
     if target_s > max_s:
         raise ValueError("target_s 不能大于 max_s")
-    times, video_end, _ = _timeline(index)
+    times, video_end, offset = _timeline(index)
+    if allowed_intervals is not None:
+        validate_allowed_intervals(allowed_intervals)
+        result = []
+        for interval in allowed_intervals:
+            lo, hi = (value - offset for value in interval["source_frame_range"])
+            if not 0 <= lo < hi <= len(times):
+                raise VideoError("获准源帧区间超出原片索引")
+            end_s = times[hi] if hi < len(times) else video_end
+            if (abs(times[lo] - interval["start_s"]) > 1e-6
+                    or abs(end_s - interval["end_s"]) > 1e-6):
+                raise VideoError("获准源帧区间与原片 PTS 不一致")
+            window = segment_index(index, _segment(index, lo, hi, "admitted", 0))
+            for part in plan_video_segments(window, target_s=target_s, max_s=max_s):
+                result.append({**part, "frame_start": lo + part["frame_start"],
+                    "frame_end": lo + part["frame_end"],
+                    "segment_id": "admitted_" + digest(interval)[:16] + "." + part["segment_id"],
+                    "admission_interval": copy.deepcopy(interval)})
+        return result
     result = []
     start = 0
     while start < len(times):
@@ -159,4 +179,6 @@ def bisect_video_segment(
               for number, (lo, hi) in enumerate(((start, split), (split, end)))]
     for child in result:
         child["parent_segment_id"] = parent
+        if "admission_interval" in segment:
+            child["admission_interval"] = copy.deepcopy(segment["admission_interval"])
     return result

@@ -1,0 +1,15 @@
+# 技术检查与数值观测分开；原始画面数值不决定标注资格。
+schema_version: ego.precheck.v2
+admission_policy: technical_only
+mode: report
+technical_revision: source-decode-pts-v3
+analysis:
+  sample_interval_s: 1
+  max_side: 640
+  continuous_max_side: 160
+  timeout_s: 3600
+  max_pixels: 33554432
+  dark_threshold: 25
+  bright_threshold: 245
+interval_policy:
+  timestamp_gap_s: 2

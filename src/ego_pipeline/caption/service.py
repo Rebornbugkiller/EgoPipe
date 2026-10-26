@@ -77,6 +77,37 @@ def _invalidate_commits(store, keys, run_id):
 
 
 def collect_sources(manifest, settings):
+    """v2 整批在同一快照锁内验真，任何一条失败都不产生模型任务。"""
+    from ..precheck.service import load_snapshot, read_jsonl
+
+    path = Path(manifest).resolve()
+    rows = read_jsonl(path)
+    if not any(row.get("schema_version") == "ego.precheck.v2" for row in rows):
+        return _collect_source_rows(path, settings)
+    if not settings.get("precheck_config"):
+        raise ValueError("消费准入清单必须提供当前 precheck_config")
+    snapshots = {str(Path(row["snapshot"]).resolve()) for row in rows
+                 if isinstance(row.get("snapshot"), str) and row["snapshot"]}
+    if (len(snapshots) != 1 or any(row.get("schema_version") != "ego.precheck.v2"
+                                 or not row.get("snapshot") for row in rows)):
+        raise ValueError("v2 caption 准入不能混合批次或契约")
+    from ..precheck.admission import _existing_precheck_lock
+
+    config_path = Path(settings["precheck_config"]).resolve()
+    manifest_sha, config_sha = file_digest(path), file_digest(config_path)
+    snapshot = Path(next(iter(snapshots)))
+    from ..precheck.service import admission_verification_batch
+
+    with _existing_precheck_lock(snapshot) as precheck_root, admission_verification_batch():
+        result = _collect_source_rows(path, settings)
+        if file_digest(path) != manifest_sha or file_digest(config_path) != config_sha:
+            raise ValueError("caption 核验期间准入清单或配置已变化，未提交标注")
+        if load_snapshot(precheck_root)[0].resolve() != snapshot:
+            raise ValueError("caption 核验期间预检快照已变化，未提交标注")
+        return result
+
+
+def _collect_source_rows(manifest, settings):
     from ..precheck.service import read_jsonl, verify_admission
 
     path = Path(manifest).resolve()
@@ -85,7 +116,8 @@ def collect_sources(manifest, settings):
         raise ValueError("caption 清单为空")
     output, seen = [], set()
     for row in rows:
-        sid = row.get("session_id", row.get("source_id", row.get("id")))
+        v2 = row.get("schema_version") == "ego.precheck.v2"
+        sid = row.get("entry_id") if v2 else row.get("session_id", row.get("source_id", row.get("id")))
         if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", sid):
             raise ValueError("caption session_id/source_id 必须是合法的唯一标识")
         if sid in seen:
@@ -115,13 +147,28 @@ def collect_sources(manifest, settings):
                 interval[key] = float(value)
             if interval["end_s"] <= interval["start_s"]:
                 raise ValueError("取样 end_s 必须大于 start_s")
+        elif v2:
+            raise ValueError("v2 caption 准入必须绑定获准原 PTS 区间")
         claimed = row.get("source_sha256")
         if claimed is not None and (not isinstance(claimed, str) or not re.fullmatch(r"[0-9a-f]{64}", claimed)):
             raise ValueError("source_sha256 必须是完整 SHA256")
         output.append({"session_id": sid, "video_path": str(video), **interval,
-                       "source_sha256": claimed, "source_session_id": row.get("source_session_id"),
+                       "source_sha256": claimed,
+                       "source_session_id": row.get("source_session_id", row.get("source_id") if v2 else None),
                        "pilot_category": row.get("pilot_stratum", row.get("pilot_category", row.get("category"))),
-                       "admission": {k: row[k] for k in ("snapshot", "report_id", "policy_key") if k in row}})
+                       "admission": {k: row[k] for k in ("snapshot", "report_id", "report_sha256", "policy_key",
+                           "interval_id", "entry_id", "source_frame_range", "admission_basis",
+                           "validation_status") if k in row}})
+    if any(row.get("schema_version") == "ego.precheck.v2" for row in rows):
+        from ..precheck.service import load_snapshot
+
+        snapshots = {str(Path(row["snapshot"]).resolve()) for row in rows
+                     if row.get("schema_version") == "ego.precheck.v2"}
+        if len(snapshots) != 1 or any(row.get("schema_version") != "ego.precheck.v2" for row in rows):
+            raise ValueError("v2 caption 准入不能混合批次或契约")
+        snapshot = Path(next(iter(snapshots)))
+        if load_snapshot(snapshot.parent.parent)[0].resolve() != snapshot:
+            raise ValueError("caption 核验期间预检快照已变化，未提交标注")
     return output
 
 

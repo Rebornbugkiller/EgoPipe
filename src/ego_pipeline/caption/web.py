@@ -11,12 +11,13 @@ import uuid
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import av
 
 from ..contracts import digest, file_digest
 from ..store import TaskStore, write_json
+from .playback import NOTICE, RECIPE, PlaybackCache
 from .review import (
     ReviewConflict,
     annotation_bounds,
@@ -33,9 +34,13 @@ UI = Path(__file__).with_name("ui.html")
 
 def make_handler(root):
     root = Path(root).resolve()
+    ui_path = Path(os.environ.get("EGO_CAPTION_UI_PATH", UI))
+    if not ui_path.is_absolute():
+        raise ValueError("Caption 页面资源必须使用绝对路径")
     token = secrets.token_urlsafe(32)
     verified = set()
     preview_store = TaskStore(root / "playback-cache")
+    playback_cache = PlaybackCache(root / "playback-cache" / "preview")
 
     def source(result):
         expected = result["source"].get("sha256")
@@ -166,7 +171,7 @@ def make_handler(root):
                 return self.send(200, value)
             if url.path == "/":
                 nonce = secrets.token_urlsafe(20)
-                content = UI.read_text().replace("<script>", f'<script nonce="{nonce}">')
+                content = ui_path.read_text().replace("<script>", f'<script nonce="{nonce}">')
                 return self.send(200, content, "text/html; charset=utf-8", {
                     "Content-Security-Policy": f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
                     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
@@ -207,10 +212,39 @@ def make_handler(root):
                 value = export_result(root, sid, mode=query.get("mode", ["reviewed"])[0], run_id=run_id)
                 return self.send(200, value, headers={
                     "Content-Disposition": f'attachment; filename="captions-{sid}-{value["export_kind"]}.json"'})
-            if url.path == "/api/media":
-                result = load_result(root, sid, query.get("run", [None])[0])
+            if url.path in ("/api/playback", "/api/media"):
+                run_id = load_run(root, query.get("run", [None])[0])["run_id"]
+                result = load_result(root, sid, run_id)
                 if query.get("version", [result["result_version"]])[0] != result["result_version"]:
                     raise ReviewConflict("模型结果已更新，请刷新后播放")
+                quality = query.get("quality", ["original"])[0]
+                if quality not in ("original", "preview"):
+                    raise ValueError("播放画质必须为 original 或 preview")
+                if url.path == "/api/playback" or quality == "preview":
+                    cached = playback_cache.request(result["source"], prepare=url.path == "/api/playback")
+                    params = {"id": sid, "version": result["result_version"], "run": run_id}
+                    playback = {"state": cached["state"], "queued": cached.get("queued", False),
+                                "queue_full": cached.get("queue_full", False), "retry_after_s": 2,
+                                "original_url": "/caption/api/media?" + urlencode({**params, "quality": "original"}),
+                                "preview_url": None, "width": None, "height": None,
+                                "max_bitrate_bps": RECIPE["max_bitrate_bps"],
+                                "source_offset_s": result["source"]["start_s"],
+                                "source_end_s": result["source"]["end_s"],
+                                "time_basis": "source_pts_seconds", "notice": NOTICE,
+                                "audio": False}
+                    if cached.get("error"):
+                        playback["error"] = cached["error"]
+                    if cached["state"] == "ready":
+                        playback.update({k: cached["metadata"][k] for k in (
+                            "width", "height", "frame_count", "source_fps", "duration_s", "elapsed_s",
+                            "size_bytes", "preview_sha256", "preserved_all_video_frames", "time_transform")})
+                        playback["preview_url"] = "/caption/api/media?" + urlencode({**params, "quality": "preview"})
+                    if url.path == "/api/playback":
+                        return self.send(200, playback)
+                    if cached["state"] != "ready":
+                        return self.send(409 if cached["state"] == "failed" else 202, playback,
+                                         headers={"Retry-After": "2"})
+                    return self.media(cached["path"])
                 return self.media(playback_path(source(result), result))
             return self.send(404, {"error": "没有这个接口"})
 

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Handpose 质检工作台</title>
+    <title>Handpose 标注工作台</title>
     <style>
       :root {
         color-scheme: light;
@@ -268,20 +268,6 @@
         padding: 25px 6px;
         color: #64767d;
       }
-      .evalstats {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 24px;
-        margin: 16px 0;
-      }
-      .evalstats strong {
-        display: block;
-        font-size: 23px;
-      }
-      .evalstats span {
-        font-size: 12px;
-        color: #64767d;
-      }
       pre {
         white-space: pre-wrap;
         overflow-wrap: anywhere;
@@ -332,623 +318,106 @@
           padding: 12px;
         }
       }
+
+      .source-filters { display: grid; grid-template-columns: minmax(180px, 1.3fr) repeat(2, minmax(130px, 1fr)) minmax(180px, 1.5fr); gap: 12px; align-items: end; }
+      .pagination { justify-content: flex-end; margin-top: 16px; }
+      .source-name { font-weight: 600; }
+      .source-meta { display: block; max-width: 500px; overflow-wrap: anywhere; }
+      .batch-picker { min-width: min(480px, 90vw); }
+      .inline-link { padding: 8px 14px; border: 1px solid #b9d7d1; border-radius: 6px; display: inline-block; }
+      @media(max-width: 900px) { .source-filters { grid-template-columns: 1fr 1fr; } }
+      @media(max-width: 500px) { .source-filters { grid-template-columns: 1fr; } }
+
     </style>
   </head>
+
   <body>
     <div class="shell">
       <header>
         <div>
           <div class="eyebrow">EGO DATA PIPELINE / HANDPOSE</div>
-          <h1>手部标注 · 可视化与质检</h1>
-          <p class="muted">自动找线索，逐段看证据，再用人工结果检验规则。</p>
+          <h1>手部标注 · 可视化与量化</h1>
+          <p class="muted">查看原视频、骨架和相机轨迹，保留每帧测量值。</p>
         </div>
         <span class="badge">本地工作台 · 源文件只读</span>
       </header>
-      <nav>
+      <nav aria-label="手部标注工作台导航">
         <a id="visualizationLink" href="/hand-qc/review">标注可视化</a>
-        <a href="#newTask">新建质检</a><a href="#batches">历史批次</a
-        ><a href="#evaluation">效果评估</a>
+        <a href="#sourceBrowser">原视频与分类</a>
+        <a href="#newTask">新建量化</a>
+        <a href="#batches">量化批次</a>
+        <a href="/metrics" target="_top">条件选数</a>
       </nav>
       <div id="message" class="notice" role="status" aria-live="polite"></div>
-      <section class="stats" aria-label="质检汇总">
-        <div class="stat">
-          <strong id="batchCount">—</strong><span>已结束批次</span>
+      <section class="stats" aria-label="量化执行汇总">
+        <div class="stat"><strong id="batchCount">—</strong><span>已结束批次</span></div>
+        <div class="stat"><strong id="sourceCount">—</strong><span>最近批次片段数</span></div>
+        <div class="stat"><strong id="durationCount">—</strong><span>最近批次片段时长</span></div>
+        <div class="stat"><strong id="taskCount">—</strong><span>正在执行的任务</span></div>
+      </section>
+      <section id="sourceBrowser" class="panel">
+        <div class="panelhead"><h2>原视频与分类</h2><a id="openSelected" class="inline-link" href="/hand-qc/review">打开当前批次可视化 →</a></div>
+        <p class="hint">按原视频分类和编号定位片段。量化尚未完成的批次也可只读查看已有标注，执行状态不代表标注好坏。</p>
+        <div class="source-filters">
+          <label class="field">查看批次<select id="browseRun" class="batch-picker" aria-label="查看批次"></select></label>
+          <label class="field">一级分类<select id="category1" aria-label="一级分类"><option value="">全部分类</option></select></label>
+          <label class="field">二级分类<select id="category2" aria-label="二级分类"><option value="">全部分类</option></select></label>
+          <label class="field">搜索原视频 / 片段<input id="sourceSearch" type="search" placeholder="输入视频或片段编号" /></label>
         </div>
-        <div class="stat">
-          <strong id="sourceCount">—</strong><span>最近批次视频数</span>
-        </div>
-        <div class="stat">
-          <strong id="eventCount">—</strong><span>最近批次全部线索</span>
-        </div>
-        <div class="stat">
-          <strong id="taskCount">—</strong><span>正在执行的任务</span>
-        </div>
+        <p id="sourceNotice" class="hint" role="status" aria-live="polite"></p>
+        <div class="table-wrap"><table><thead><tr><th>原视频 / 片段</th><th>分类</th><th>原始范围</th><th>执行状态</th><th>操作</th></tr></thead><tbody id="sourceRows"></tbody></table></div>
+        <div class="row pagination"><span id="sourcePage"></span><button id="sourcePrev" class="secondary" type="button">上一页</button><button id="sourceNext" class="secondary" type="button">下一页</button></div>
       </section>
       <div class="layout">
         <section id="newTask" class="panel">
-          <h2>新建质检</h2>
-          <p class="hint">
-            填写运行服务这台机器上的文件路径。结果写入新批次，原视频和标注保持不变。
-          </p>
+          <h2>新建量化</h2>
+          <p class="hint">填写运行服务这台机器上的文件路径。结果写入新批次，原视频和标注保持不变。</p>
           <form id="taskForm">
-            <label class="field"
-              >输入方式<select id="inputMode">
-                <option value="single">单条视频</option>
-                <option value="manifest">批量 JSONL 清单</option>
-              </select></label
-            >
+            <label class="field">输入方式<select id="inputMode"><option value="single">单条视频</option><option value="manifest">批量 JSONL 清单</option></select></label>
             <div id="singleFields">
               <div class="grid">
-                <label class="field"
-                  >视频 ID<input
-                    id="sourceId"
-                    required
-                    pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
-                    placeholder="例如 recording-001" /></label
-                ><label class="field"
-                  >原始录制会话 ID<input
-                    id="recordingId"
-                    placeholder="可选，用于隔离校准和验收"
-                /></label>
+                <label class="field">片段 ID<input id="sourceId" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}" placeholder="例如 recording-001-clip-01" /></label>
+                <label class="field">原始录制会话 ID<input id="recordingId" placeholder="可选" /></label>
               </div>
-              <label class="field"
-                >原视频路径<input
-                  id="videoPath"
-                  required
-                  placeholder="/data/recording/source.mp4"
-              /></label>
-              <label class="field"
-                >Handpose 标注路径<input
-                  id="handsPath"
-                  required
-                  placeholder="/data/recording/hands.npz"
-              /></label>
-              <label class="field"
-                >相机内参路径<input
-                  id="calibrationPath"
-                  placeholder="/data/recording/calibration.json（可选）"
-              /></label>
-              <label class="field">相机轨迹路径<input id="cameraPath" placeholder="/data/recording/camera.npz（可选，用于世界轨迹）" /></label>
-              <label class="field">原始手部对照路径<input id="rawHandsPath" placeholder="/data/recording/hands_raw.npz（可选，与待检版本分开统计）" /></label>
-              <label class="field">片段时间映射<input id="timestampMapPath" placeholder="可选；抽出的回放片段使用对应的时间映射 NPZ" /></label>
-              <label class="field"
-                >数据分组<select id="split">
-                  <option value="unassigned">未分组</option>
-                  <option value="calibration">阈值校准组</option>
-                  <option value="validation">独立验收组</option>
-                </select></label
-              >
+              <label class="field">原视频路径<input id="videoPath" required placeholder="/data/recording/source.mp4" /></label>
+              <label class="field">Handpose 标注路径<input id="handsPath" required placeholder="/data/recording/hands.npz" /></label>
+              <label class="field">相机内参路径<input id="calibrationPath" placeholder="/data/recording/calibration.json（可选）" /></label>
+              <label class="field">相机轨迹路径<input id="cameraPath" placeholder="/data/recording/camera.npz（可选）" /></label>
+              <label class="field">原始手部对照路径<input id="rawHandsPath" placeholder="/data/recording/hands_raw.npz（可选）" /></label>
+              <label class="field">片段时间映射<input id="timestampMapPath" placeholder="可选；回放片段对应的时间映射 NPZ" /></label>
+              <details><summary>来源标识（用于联合选数）</summary>
+                <label class="field">原视频 ID<input id="videoId" placeholder="沿用正式来源中的 video_id" /></label>
+                <label class="field">导入批次 ID<input id="importId" placeholder="沿用正式来源中的 import_id" /></label>
+                <label class="field">整原视频 SHA-256<input id="sourceSha256" pattern="[0-9a-fA-F]{64}" placeholder="可选，不能填写抽帧指纹或裁片摘要" /></label>
+              </details>
             </div>
             <div id="manifestFields" hidden>
-              <label class="field"
-                >JSONL 清单路径<input
-                  id="manifestPath"
-                  placeholder="/data/hand-qc-manifest.jsonl"
-                  disabled
-              /></label>
-              <p class="hint">
-                每行包含 id、video_path、hands_path；可附带
-                calibration_path、camera_path、raw_hands_path、timestamp_map_path、recording_id、split
-                和虚拟片段信息。相对路径按清单所在目录解析。
-              </p>
+              <label class="field">JSONL 清单路径<input id="manifestPath" placeholder="/data/hand-metrics-manifest.jsonl" disabled /></label>
+              <p class="hint">每行包含 id、video_path、hands_path；可附带 camera_path、calibration_path、raw_hands_path、timestamp_map_path、clip 和来源标识。相对路径按清单所在目录解析。</p>
             </div>
-            <details>
-              <summary>检测设置</summary>
-              <p class="hint">
-                默认沿用最近批次设置。内参不兼容或光流依赖不可用时，保留可完成的坐标检查，图像检查显示未完成。
-              </p>
-              <label class="field"
-                >图像检查上限（留空为全部帧）<input
-                  id="frameLimit"
-                  type="number"
-                  min="1"
-                  step="1" /></label
-              ><label class="field"
-                >自定义 JSON / YAML 配置路径<input
-                  id="configPath"
-                  placeholder="可选；填写后优先使用该文件全部设置"
-              /></label>
+            <details><summary>计算设置</summary>
+              <p class="hint">默认沿用最近批次的计算方法。缺少内参或图像依赖时，坐标量化继续执行，不能计算的项保留缺测原因。</p>
+              <label class="field">图像量化上限（留空为全部帧）<input id="frameLimit" type="number" min="1" step="1" /></label>
+              <label class="field">自定义 JSON / YAML 配置路径<input id="configPath" placeholder="可选；填写后优先使用该文件的计算设置" /></label>
             </details>
-            <p class="hint">
-              检查覆盖坐标、时序和短窗光流。任务逐条执行，单条失败不会算作通过。
-            </p>
-            <button id="submitTask" class="primary" type="submit">
-              开始自动质检
-            </button>
+            <p class="hint">任务只计算已有标注的数值，不运行手姿模型、不修改标注。单条任务失败会显示原因。</p>
+            <button id="submitTask" class="primary" type="submit">开始量化</button>
           </form>
         </section>
         <section class="panel">
-          <div class="panelhead">
-            <h2>任务进度</h2>
-            <button class="secondary" id="refresh">刷新</button>
-          </div>
-          <p class="hint">
-            进度按视频更新；单条视频处理中不显示虚假的帧完成百分比。关闭网页不会取消后台任务。
-          </p>
+          <div class="panelhead"><h2>任务进度</h2><button class="secondary" id="refresh" type="button">刷新</button></div>
+          <p class="hint">进度按片段更新。处理中不会编造帧完成百分比；关闭网页不会取消后台任务。</p>
           <div id="taskList" aria-live="polite"></div>
         </section>
       </div>
       <section id="batches" class="panel">
-        <div class="panelhead">
-          <h2>历史批次</h2>
-          <span class="badge warn"
-            >执行完成 ≠ 标注合格 ·
-            仅显示当前版本，旧版文件保留原目录，需重新检查</span
-          >
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>批次</th>
-                <th>视频 / 时长</th>
-                <th>执行状态</th>
-                <th>全部线索</th>
-                <th>处理耗时</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="batchRows"></tbody>
-          </table>
-        </div>
-        <p id="noBatches" class="empty" hidden>
-          还没有质检结果。先提交一条视频，完成后从这里进入复核。
-        </p>
+        <div class="panelhead"><h2>量化批次</h2><span class="badge">以下仅表示计算执行状态</span></div>
+        <div class="table-wrap"><table><thead><tr><th>批次</th><th>片段 / 时长</th><th>执行状态</th><th>处理耗时</th><th>操作</th></tr></thead><tbody id="batchRows"></tbody></table></div>
+        <p id="noBatches" class="empty" hidden>还没有量化批次。可以在上方提交已有标注，或查看已有的只读标注。</p>
         <p class="hint path" id="outputDir"></p>
       </section>
-      <section id="evaluation" class="panel">
-        <h2>人工复核与效果评估</h2>
-        <p class="hint">
-          先进入批次复核。完整检查未报警区间，才能估计召回率；未标注的数据不会按正确处理。
-        </p>
-        <div class="row">
-          <label class="field">评估批次<select id="evalRun"></select></label
-          ><button id="evaluate" class="primary">生成评估报告</button
-          ><button id="calibrate" class="secondary">尝试阈值校准</button>
-        </div>
-        <details>
-          <summary>使用已有阈值配置重评</summary>
-          <label class="field"
-            >冻结配置路径<input
-              id="thresholdPath"
-              placeholder="可选；只允许改阈值，光流参数变更需要重跑"
-          /></label>
-        </details>
-        <p class="hint">
-          校准只使用校准组。样本不足时显示缺口，不生成冻结配置；开发集校准不等于独立验收通过。
-        </p>
-        <div id="evaluationResult" class="empty">
-          选择批次后生成报告，或查看已经保存的评估结果。
-        </div>
-      </section>
-      <footer>
-        所有自动报警均为候选线索。这里不输出未经校准的综合质量分，也不报告三维真值精度。
-      </footer>
+      <footer>数值和执行状态分别记录。需要选数据时，在“条件选数”中填写条件；这里不生成质量等级、默认异常裁决或训练 mask。</footer>
     </div>
-    <script>
-      const QC_BASE = "/hand-qc";
-      const $ = (id) => document.getElementById(id);
-      const stateNames = {
-        running: "执行中",
-        completed: "执行结束",
-        partial: "部分检查未完成",
-        failed: "执行失败",
-        interrupted: "已中断",
-      };
-      let state = null,
-        defaults = {},
-        pending = false,
-        refreshing = false,
-        signature = "",
-        selectedRun = new URLSearchParams(location.search).get("run");
-      const el = (tag, text, cls) => {
-        const n = document.createElement(tag);
-        if (text !== undefined) n.textContent = text;
-        if (cls) n.className = cls;
-        return n;
-      };
-      const sec = (v) => (v == null ? "—" : `${Number(v).toFixed(1)} 秒`);
-      const pct = (v) => (v == null ? "未判定" : `${(v * 100).toFixed(1)}%`);
-      const link = (text, url) => {
-        const a = el("a", text);
-        a.href = QC_BASE + url;
-        return a;
-      };
-      const reviewUrl = (id) => "/review?run=" + encodeURIComponent(id);
-      function message(text) {
-        $("message").textContent = text;
-      }
-      async function api(url, body) {
-        const response = await fetch(
-          QC_BASE + url,
-          body
-            ? {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "X-QC-Token": state.token,
-                },
-                body: JSON.stringify(body),
-              }
-            : {},
-        );
-        const data = await response.json();
-        if (!response.ok) throw Error(data.error || response.status);
-        return data;
-      }
-      function controls() {
-        const busy = pending || state?.jobs.some((j) => j.status === "running");
-        $("submitTask").disabled = !state || busy;
-        $("evaluate").disabled = !state || busy || !$("evalRun").value;
-        $("calibrate").disabled = $("evaluate").disabled;
-      }
-      function jobCard(job) {
-        const box = el("div", undefined, "job"),
-          row = el("div", undefined, "row");
-        row.append(
-          el(
-            "strong",
-            job.kind === "check"
-              ? "自动质检"
-              : job.calibrate
-                ? "阈值校准"
-                : "人工标签评估",
-          ),
-          el(
-            "span",
-            stateNames[job.status] || job.status,
-            "badge " +
-              (job.status === "completed"
-                ? "ok"
-                : job.status === "failed"
-                  ? "bad"
-                  : "warn"),
-          ),
-        );
-        box.append(
-          row,
-          el(
-            "p",
-            new Date(job.created_s * 1000).toLocaleString("zh-CN"),
-            "muted",
-          ),
-        );
-        if (job.status === "running") {
-          const p = job.progress || {};
-          box.append(
-            el(
-              "p",
-              `${p.phase || "处理中"}${p.source_id ? " · " + p.source_id : ""}${p.total ? ` · 已结束 ${p.completed}/${p.total} 条` : ""}`,
-            ),
-          );
-          const bar = el("progress");
-          bar.setAttribute("aria-label", "任务执行中");
-          box.append(bar);
-        }
-        if (job.summary)
-          box.append(
-            el(
-              "p",
-              `${job.summary.sources} 条视频 · ${job.summary.events} 条线索 · ${sec(job.summary.elapsed_s)}`,
-            ),
-          );
-        if (job.error) box.append(el("p", job.error, "notice"));
-        if (job.run_id) {
-          const actions = el("div", undefined, "row");
-          actions.append(link("查看骨架与 3D →", reviewUrl(job.run_id)));
-          if (job.result) {
-            const button = el("button", "查看评估", "secondary");
-            button.onclick = () => {
-              $("evalRun").value = job.run_id;
-              selectedRun = job.run_id;
-              renderEvaluation(job);
-              $("evaluation").scrollIntoView({ behavior: "smooth" });
-            };
-            actions.append(button);
-          }
-          box.append(actions);
-        }
-        return box;
-      }
-      function renderBatches() {
-        const tbody = $("batchRows");
-        tbody.replaceChildren();
-        for (const batch of state.batches) {
-          const row = el("tr");
-          row.append(
-            el("td", batch.run_id),
-            el("td", `${batch.sources} 条 / ${sec(batch.video_duration_s)}`),
-            el(
-              "td",
-              `完整 ${batch.statuses.complete || 0} · 部分 ${batch.statuses.partial || 0} · 失败 ${batch.statuses.failed || 0}`,
-            ),
-            el("td", String(batch.events)),
-            el("td", sec(batch.elapsed_s)),
-          );
-          const actions = el("td");
-          actions.append(link("查看骨架与 3D →", reviewUrl(batch.run_id)));
-          row.append(actions);
-          tbody.append(row);
-        }
-        $("noBatches").hidden = !!state.batches.length;
-        const old = $("evalRun").value || selectedRun;
-        $("evalRun").replaceChildren();
-        for (const batch of state.batches) {
-          const o = el("option", batch.run_id);
-          o.value = batch.run_id;
-          $("evalRun").append(o);
-        }
-        if (state.batches.some((b) => b.run_id === old))
-          $("evalRun").value = old;
-        selectedRun = $("evalRun").value;
-        $("visualizationLink").href = QC_BASE + reviewUrl(selectedRun || "");
-        if (selectedRun && parent !== window) {
-          parent.postMessage({type: "qc-context", view: "tasks", run: selectedRun,
-                              sources: state.batches.find(b => b.run_id === selectedRun).sources}, location.origin);
-        }
-      }
-      function renderEvaluation(job) {
-        const box = $("evaluationResult");
-        box.className = "";
-        box.replaceChildren();
-        if (!job?.result) {
-          box.append(
-            el(
-              "p",
-              "当前批次还没有评估报告。保存人工复核后，点击“生成评估报告”。",
-              "empty",
-            ),
-          );
-          return;
-        }
-        const r = job.result;
-        if (r.review_policy_version !== state.review_policy_version) {
-          box.append(
-            el(
-              "p",
-              "此报告使用旧版规则，请使用当前版本重新运行检查和评估。",
-              "notice",
-            ),
-          );
-          return;
-        }
-        box.append(
-          el(
-            "p",
-            `报告生成于 ${new Date(job.finished_s * 1000).toLocaleString("zh-CN")}，后续新增复核需重新生成。`,
-            "hint",
-          ),
-        );
-        const stats = el("div", undefined, "evalstats");
-        for (const [title, value] of [
-          ["人工复核线索命中率", pct(r.reviewed_event_precision)],
-          ["光流不可判定的手帧比例", pct(r.unobservable_hand_fraction)],
-          ["人工复核用时", sec(r.review_elapsed_s)],
-          ["未仲裁分歧", String(r.conflicts.length)],
-        ]) {
-          const cell = el("div");
-          cell.append(el("strong", value), el("span", title));
-          stats.append(cell);
-        }
-        box.append(stats);
-        box.append(
-          el(
-            "p",
-            `确认问题 ${r.event_reviews.confirmed} · 误报 ${r.event_reviews.false_positive} · 无法判断 ${r.event_reviews.uncertain}`,
-          ),
-        );
-        for (const [split, label] of [
-          ["calibration", "校准组"],
-          ["validation", "独立验收组"],
-          ["unassigned", "未分组"],
-        ]) {
-          const data = r.splits[split];
-          box.append(
-            el("h3", `${label} · 完整审核 ${sec(data.audited_duration_s)}`),
-          );
-          const rows = Object.entries(data.per_type);
-          if (!rows.length) {
-            box.append(
-              el(
-                "p",
-                "暂无可计算的问题类型；无人工问题样本时不显示召回率。",
-                "hint",
-              ),
-            );
-            continue;
-          }
-          const table = el("table"),
-            head = el("tr");
-          for (const s of [
-            "问题类型",
-            "命中",
-            "误报",
-            "漏报",
-            "命中率",
-            "召回率",
-          ])
-            head.append(el("th", s));
-          table.append(head);
-          for (const [kind, v] of rows) {
-            const tr = el("tr");
-            for (const text of [
-              state.labels[kind] || kind,
-              v.tp,
-              v.fp,
-              v.fn,
-              pct(v.precision),
-              pct(v.recall),
-            ])
-              tr.append(el("td", String(text)));
-            table.append(tr);
-          }
-          const wrap = el("div", undefined, "table-wrap");
-          wrap.append(table);
-          box.append(wrap);
-        }
-        if (r.calibration) {
-          box.append(
-            el("h3", "阈值校准结果"),
-            el(
-              "p",
-              r.calibration.status === "development_only"
-                ? "已生成开发集配置，仍需独立验收。"
-                : "样本证据不足，未生成冻结配置。",
-              "notice",
-            ),
-          );
-          const details = el("details");
-          details.append(
-            el("summary", "查看校准依据与各类型缺口"),
-            el("pre", JSON.stringify(r.calibration, null, 2)),
-          );
-          box.append(details);
-        }
-        const notes = el("ul", undefined, "hint");
-        for (const text of r.limitations) notes.append(el("li", text));
-        box.append(notes);
-        const actions = el("div", undefined, "row"),
-          base =
-            "/api/job-artifact?job=" + encodeURIComponent(job.id) + "&name=";
-        actions.append(link("下载评估 JSON", base + "evaluation.json"));
-        if (r.development_config_path)
-          actions.append(
-            link("下载开发集阈值配置", base + "evaluation.json.config.json"),
-          );
-        box.append(actions);
-      }
-      function currentEvaluation() {
-        renderEvaluation(
-          state.jobs.find((j) => j.run_id === $("evalRun").value && j.result),
-        );
-      }
-      async function refresh() {
-        if (refreshing) return;
-        refreshing = true;
-        try {
-          const first = !state;
-          const data = await api("/api/workbench");
-          state = data;
-          if (first) {
-            defaults = data.defaults;
-            $("frameLimit").value = defaults.max_image_frames || "";
-          }
-          $("batchCount").textContent = data.batches.length;
-          $("sourceCount").textContent = data.batches[0]?.sources ?? "—";
-          $("eventCount").textContent = data.batches[0]?.events ?? "—";
-          $("taskCount").textContent = data.jobs.filter(
-            (j) => j.status === "running",
-          ).length;
-          $("outputDir").textContent = "结果目录：" + data.output_dir;
-          const next = JSON.stringify([data.batches, data.jobs]);
-          if (signature !== next) {
-            signature = next;
-            renderBatches();
-            $("taskList").replaceChildren(...data.jobs.map(jobCard));
-            if (!data.jobs.length)
-              $("taskList").append(
-                el(
-                  "p",
-                  "暂无网页任务。已有的命令行批次也会出现在下方历史列表。",
-                  "empty",
-                ),
-              );
-            currentEvaluation();
-          }
-          controls();
-        } finally {
-          refreshing = false;
-        }
-      }
-      async function action(fn) {
-        try {
-          await fn();
-        } catch (e) {
-          message(e.message);
-        } finally {
-          controls();
-        }
-      }
-      $("inputMode").onchange = () => {
-        const single = $("inputMode").value === "single";
-        $("singleFields").hidden = !single;
-        $("manifestFields").hidden = single;
-        for (const node of $("singleFields").querySelectorAll("input,select"))
-          node.disabled = !single;
-        $("manifestPath").disabled = single;
-        $("manifestPath").required = !single;
-      };
-      $("taskForm").onsubmit = (e) => {
-        e.preventDefault();
-        action(async () => {
-          pending = true;
-          controls();
-          try {
-            const config = {
-              ...defaults,
-              max_image_frames: $("frameLimit").value
-                ? Number($("frameLimit").value)
-                : null,
-            };
-            const body = {
-              kind: "check",
-              config,
-              config_path: $("configPath").value.trim() || null,
-            };
-            if ($("inputMode").value === "manifest")
-              body.manifest_path = $("manifestPath").value.trim();
-            else {
-              const source = {
-                id: $("sourceId").value.trim(),
-                video_path: $("videoPath").value.trim(),
-                hands_path: $("handsPath").value.trim(),
-                split: $("split").value,
-              };
-              if ($("calibrationPath").value.trim())
-                source.calibration_path = $("calibrationPath").value.trim();
-              if ($("cameraPath").value.trim()) source.camera_path = $("cameraPath").value.trim();
-              if ($("rawHandsPath").value.trim()) source.raw_hands_path = $("rawHandsPath").value.trim();
-              if ($("timestampMapPath").value.trim()) source.timestamp_map_path = $("timestampMapPath").value.trim();
-              if ($("recordingId").value.trim())
-                source.recording_id = $("recordingId").value.trim();
-              body.sources = [source];
-            }
-            await api("/api/jobs", body);
-            message("任务已提交。进度按视频更新，结果会保存到新的批次。");
-            await refresh();
-          } finally {
-            pending = false;
-          }
-        });
-      };
-      async function evaluate(calibrate) {
-        pending = true;
-        controls();
-        try {
-          await api("/api/jobs", {
-            kind: "evaluate",
-            run_id: $("evalRun").value,
-            calibrate,
-            threshold_config: $("thresholdPath").value.trim() || null,
-          });
-          message("评估任务已提交，完成后会在下方显示结果。");
-          await refresh();
-        } finally {
-          pending = false;
-        }
-      }
-      $("evaluate").onclick = () => action(() => evaluate(false));
-      $("calibrate").onclick = () => action(() => evaluate(true));
-      $("evalRun").onchange = () => {
-        selectedRun = $("evalRun").value;
-        currentEvaluation();
-        controls();
-      };
-      $("refresh").onclick = () => action(refresh);
-      action(refresh);
-      setInterval(() => {
-        if (!document.hidden) action(refresh);
-      }, 3000);
-    </script>
+    <script src="/hand-qc/static/workbench.js"></script>
   </body>
 </html>

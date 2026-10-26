@@ -46,7 +46,8 @@ def validate_payload(payload, config):
     index = json.loads(Path(index_path).read_text())
     options = config['long_video']
     clip = payload['clip']
-    segments = plan_video_segments(index, target_s=options['target_s'], max_s=options['max_s'])
+    segments = plan_video_segments(index, target_s=options['target_s'], max_s=options['max_s'],
+                                   allowed_intervals=source.allowed_intervals)
     matched = [segment for segment in segments if all(clip.get(k) == v for k, v in segment.items())]
     if len(matched) != 1:
         raise ValueError('借入片段不属于原 PTS 分段计划')
@@ -55,7 +56,8 @@ def validate_payload(payload, config):
     expected = {**matched[0], 'clip_id': expected_id, 'source_id': source.session_id,
         'source_fingerprint': fingerprints['video_path'], 'calibration_group_id': source.session_id,
         'coordinate_scope': 'independent_clip', 'coordinate_segment_id': expected_id,
-        'parent_clip_id': None, 'cut_reason': 'duration'}
+        'parent_clip_id': None,
+        'cut_reason': 'precheck_interval' if source.allowed_intervals is not None else 'duration'}
     if clip != expected:
         raise ValueError('借入片段坐标、父源或身份不一致')
     return source, index, index_path, artifact(results['calibration'], 'calibration')

@@ -1,36 +1,24 @@
-"""原始视频质检工作台：只暴露批次中的文件，复核沿用现有准入规则。"""
+"""原始技术扫描与量化工作台；数值不产生质量结论。"""
 
 from __future__ import annotations
 
 import copy
-import hmac
 import json
 import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import ROUTES
-from .policy import evaluate_policy, review_kind, reviewable
-from .service import ReviewConflict, import_review_records, load_snapshot, reviews_history
+from .service import load_snapshot, verify_source_identity
 
 UI = Path(__file__).with_name("ui")
-STATES = ("pass", "exclude", "review", "error")
-MODULE_NOT_CONFIGURED_PAGE = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{module} · 尚未配置</title></head>
-<body style="font-family:system-ui,sans-serif;color:#18312c;background:#f4f7f5;padding:32px">
-<main style="max-width:720px;margin:auto"><h1>尚未配置 {module} 结果目录</h1>
-<p>当前工作台没有加载 {module} 结果。</p>
-<p>生成结果后，在启动工作台时使用 <code>{flag}</code> 指定结果目录。</p>
-<p>例如：<code>ego-pipeline precheck-web {flag} /path/to/{result_dir}</code></p>
-</main></body></html>
-"""
+MODULE_NOT_CONFIGURED_PAGE = """<!doctype html><html lang="zh"><meta charset="utf-8"><title>{module}</title><body><h1>尚未配置 {module} 结果目录</h1><p>启动工作台时使用 <code>{flag}</code> 指定目录。</p></body></html>"""
 
 
 class WebError(Exception):
@@ -52,16 +40,21 @@ def media_state(report):
 
 
 def workflow_state(report, mode):
-    """流程待处理包含所有尚未获准标注的结论，原诊断状态单独保留。"""
-    return {route: {"annotation_eligible": mode == "enforce" and report["routes"][route]["decision"] == "pass",
-                    "workflow_status": "eligible" if mode == "enforce"
-                    and report["routes"][route]["decision"] == "pass" else "pending"}
-            for route in ROUTES}
+    return {
+        route: {
+            "annotation_eligible": mode == "enforce"
+            and any(row["decision"] == "pass" for row in report["routes"][route].get("intervals", [])),
+            "technical_state": report["routes"][route]["decision"],
+        }
+        for route in ROUTES
+    }
 
 
 class ReviewStore:
-    def __init__(self, root):
+    def __init__(self, root, *, analysis_root=None):
         self.root = Path(root).resolve() if root is not None else None
+        if analysis_root is not None and not Path(analysis_root).is_dir():
+            raise ValueError("分析证据根必须是已存在的目录")
         self.lock = threading.RLock()
         self.snapshot = None
         self.reports = {}
@@ -73,8 +66,9 @@ class ReviewStore:
         with self.lock:
             if self.root is None:
                 return
-            latest = json.loads((self.root / "latest.json").read_text())
-            if self.snapshot is not None and latest.get("snapshot") == str(self.snapshot):
+            if not (self.root / "latest.json").is_file():
+                if not self.root.is_dir():
+                    raise ValueError("技术扫描目录不存在")
                 return
             snapshot, reports, config = load_snapshot(self.root)
             self.snapshot, self.config = snapshot, config
@@ -84,135 +78,100 @@ class ReviewStore:
     def check_snapshot(self, expected):
         self.refresh()
         if self.snapshot is None:
-            raise WebError(409, "尚未加载原始视频预检批次，请先运行 precheck 并指定其输出目录")
+            raise WebError(409, "尚未加载新版技术扫描批次；旧结果已清理")
         if expected and expected != self.snapshot.name:
-            raise WebError(409, "批次已更新，请刷新列表后继续")
+            raise WebError(409, "批次已更新，请刷新")
 
     def report(self, source_id, expected=None):
         with self.lock:
             self.check_snapshot(expected)
             if source_id not in self.reports:
-                raise WebError(404, "当前批次中没有这条视频")
+                raise WebError(404, "当前批次没有这条视频")
             return copy.deepcopy(self.reports[source_id])
 
     def batch(self):
         with self.lock:
             self.refresh()
-            if self.root is None:
-                return {"snapshot": None, "name": "未加载原始视频预检", "mode": "report",
-                        "rules_revision": "未配置", "calibrated": False, "summary": {}, "rows": [],
-                        "notice": "尚未加载原始视频预检。可使用已配置的标注模块，或指定预检输出目录。"}
-            rows = []
-            for sid, r in self.reports.items():
-                a = r["analysis"]
-                source = r["source"]
-                meta = a.get("metadata", {})
-                rows.append(
+            return {
+                "snapshot": self.snapshot.name if self.snapshot else None,
+                "name": self.root.name if self.root else "未加载技术扫描",
+                "mode": self.config.get("mode", "report"),
+                "admission_policy": "technical_only",
+                "summary": self.summary,
+                "rows": [
                     {
                         "source_id": sid,
-                        "name": Path(
-                            source["input_path"] if source.get("input_path") else source["video_path"]
-                        ).name,
-                        "provenance": source.get("provenance", {}),
-                        "duration_s": meta.get("duration_s"),
-                        "width": meta.get("width"),
-                        "height": meta.get("height"),
-                        "fps": meta.get("fps"),
+                        "name": Path(r["source"]["video_path"]).name,
+                        "source_sha256": r["source"].get("sha256"),
+                        "duration_s": r["analysis"].get("metadata", {}).get("duration_s"),
                         "routes": r["routes"],
-                        "workflow": workflow_state(r, self.config["mode"]),
-                        "created_at": r["created_at"],
-                        "source_sha256": source.get("sha256"),
-                        "has_evidence": bool(a.get("evidence")),
-                        "sample_count": a.get("coverage", {}).get("uniform_frames", 0),
+                        "metrics": r["analysis"].get("metric_summary", {}),
+                        "metric_computation_status": r["analysis"].get("metric_computation_status"),
                         "media_state": media_state(r),
-                        "duplicate_count": len(r.get("duplicate_group", [])),
-                        "metrics": {
-                            k: a.get("metrics", {}).get(k)
-                            for k in ("hand_visible_ratio", "blur_ratio", "black_ratio")
-                        },
                     }
-                )
-            return {
-                "snapshot": self.snapshot.name,
-                "name": self.root.name,
-                "mode": self.config["mode"],
-                "rules_revision": self.config["rules"]["revision"],
-                "calibrated": self.config["rules"]["calibrated"],
-                "summary": self.summary,
-                "rows": rows,
+                    for sid, r in self.reports.items()
+                ],
             }
 
     def detail(self, source_id, expected=None):
-        with self.lock:
-            r = self.report(source_id, expected)
-            source = r["source"]
-            return {
-                "snapshot": self.snapshot.name,
-                "report": r,
-                "workflow": workflow_state(r, self.config["mode"]),
-                "media_state": media_state(r),
-                "machine_routes": evaluate_policy(r["analysis"], self.config["rules"]),
-                "can_pass": {route: reviewable(r, route) for route in ROUTES},
-                "can_review": bool(source.get("sha256")) and media_state(r) == "available",
-                "history": [
-                    {**h, "review_kind": review_kind(h)}
-                    for h in reviews_history(self.root) if h.get("source_sha256") == source.get("sha256")
-                ],
-                "mode": self.config["mode"],
-                "rules": self.config["rules"],
-            }
-
-    def evidence(self, source_id, index, expected=None):
-        report = self.report(source_id, expected)
-        evidence = report["analysis"].get("evidence", [])
-        if index < 0 or index >= len(evidence):
-            raise WebError(404, "没有这张证据截图")
-        directory = Path(report["analysis_dir"]).resolve()
-        path = (directory / evidence[index]["path"]).resolve()
-        if not directory.is_relative_to(self.root) or not path.is_relative_to(directory):
-            raise WebError(403, "证据文件不在当前预检目录中")
-        return path
-
-    def review(self, body):
-        fields = ("report_id", "source_sha256", "route", "rules_revision", "decision", "reviewer", "evidence")
-        if not isinstance(body, dict) or not isinstance(body.get("snapshot"), str) or not body["snapshot"]:
-            raise WebError(400, "复核必须绑定当前批次")
-        if any(not isinstance(body.get(k), str) or not body[k].strip() for k in fields):
-            raise WebError(400, "请填写复核人和理由，并重新加载完整报告")
-        if len(body["reviewer"]) > 100 or len(body["evidence"]) > 4000:
-            raise WebError(400, "复核人最长 100 字，理由最长 4000 字")
-        incoming = {key: body[key].strip() for key in fields}
-        try:
-            incoming["review_kind"] = review_kind(body)
-        except ValueError as exc:
-            raise WebError(400, str(exc)) from exc
-        with self.lock:
-            self.check_snapshot(body["snapshot"])
-            result = import_review_records(self.root, [incoming], expected_snapshot=body["snapshot"])
-            self.refresh()
-            return {"saved": True, "snapshot": self.snapshot.name, "summary": result}
+        r = self.report(source_id, expected)
+        return {
+            "snapshot": self.snapshot.name,
+            "report": r,
+            "workflow": workflow_state(r, self.config["mode"]),
+            "media_state": media_state(r),
+            "mode": self.config["mode"],
+        }
 
 
 class ReviewServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root=None, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
+    def __init__(
+        self,
+        root=None,
+        host="127.0.0.1",
+        port=8766,
+        hand_qc_root=None,
+        caption_root=None,
+        dispatch_dir=None,
+        *,
+        analysis_root=None,
+    ):
         if host not in {"127.0.0.1", "localhost"}:
             raise ValueError("质检工作台仅绑定本机；远程访问请使用 SSH 端口转发")
-        self.store = ReviewStore(root)
+        self.store = ReviewStore(root, analysis_root=analysis_root)
+        from .dispatch_view import DispatchView
+
+        self.dispatch_view = DispatchView(dispatch_dir)
+        self.dispatch_media_verified = set()
         from ..hand_qc.web import make_handler
 
-        self.hand_qc_handler = make_handler(hand_qc_root or Path(root) / "hand-qc") if (hand_qc_root or root) else None
+        self.hand_qc_handler = make_handler(hand_qc_root) if hand_qc_root is not None else None
         self.caption_handler = None
         if caption_root is not None:
             from ..caption.web import make_handler as make_caption_handler
 
             self.caption_handler = make_caption_handler(caption_root)
         self.caption_only = caption_root is not None and root is None and hand_qc_root is None
-        self.default_module = "caption" if self.caption_only else (
-            "hand-qc" if hand_qc_root is not None and root is None and caption_root is None else "precheck")
+        self.default_module = (
+            "caption"
+            if self.caption_only
+            else (
+                "hand-qc"
+                if hand_qc_root is not None and root is None and caption_root is None
+                else "precheck"
+            )
+        )
+        from ..metric_selection import MetricSelectionStore
+
+        self.metrics_store = MetricSelectionStore(raw_root=root, post_root=hand_qc_root)
         self.csrf = secrets.token_urlsafe(32)
         super().__init__((host, port), ReviewHandler)
+
+    def server_close(self):
+        self.metrics_store.close()
+        super().server_close()
 
 
 class ReviewHandler(BaseHTTPRequestHandler):
@@ -221,7 +180,16 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def log_message(self, *unused):
         pass
 
-    def send_headers(self, status, mime, length=None, extra=None, *, allow_same_origin_frame=False):
+    def send_headers(
+        self,
+        status,
+        mime,
+        length=None,
+        extra=None,
+        *,
+        allow_same_origin_frame=False,
+        content_security_policy=None,
+    ):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
@@ -229,7 +197,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            content_security_policy
+            or "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             "media-src 'self'; connect-src 'self'; frame-ancestors "
             + ("'self'" if allow_same_origin_frame else "'none'"),
         )
@@ -266,115 +235,237 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def dispatch(self):
         self.check_origin()
         url = urlsplit(self.path)
-        if (url.path in {"/hand-qc/", "/hand-qc/review"} and self.command in {"GET", "HEAD"}
-                and self.headers.get("Sec-Fetch-Dest") == "document"):
-            # 旧书签进入统一外壳；同源 iframe 和旧 HTTP 客户端继续使用原接口。
-            params = parse_qs(url.query)
-            query = {"qc_view": "review" if url.path.endswith("/review") else "tasks"}
-            if params.get("run"):
-                query["run"] = params["run"][0]
-            self.send_headers(302, "text/plain", 0, {"Location": "/?" + urlencode(query) + "#hand-qc"})
-            return
-        if url.path == "/hand-qc":
-            self.send_headers(302, "text/plain", 0, {"Location": "/hand-qc/"})
-            return
-        if url.path.startswith("/hand-qc/"):
-            if self.server.hand_qc_handler is None:
-                if url.path in {"/hand-qc/", "/hand-qc/review"} and self.command in {"GET", "HEAD"}:
-                    return self.empty_module("手部标注质检", "--hand-qc-dir", "hand-qc-results")
-                raise WebError(404, "尚未配置手部标注质检目录")
-            # 同一监听端口、同一 HTTP 请求；复用模块处理器，不创建第二个服务或转发端口。
-            handler = self.server.hand_qc_handler.__new__(self.server.hand_qc_handler)
-            handler.__dict__.update(self.__dict__)
-            getattr(handler, "do_" + self.command)()
-            return
-        if url.path == "/caption":
-            self.send_headers(302, "text/plain", 0, {"Location": "/caption/"})
-            return
-        if url.path.startswith("/caption/"):
-            if self.server.caption_handler is None:
-                if url.path == "/caption/" and self.command in {"GET", "HEAD"}:
-                    return self.empty_module("Caption", "--caption-dir", "caption-results")
-                raise WebError(404, "尚未配置 Caption 结果目录，请指定 --caption-dir")
-            handler = self.server.caption_handler.__new__(self.server.caption_handler)
-            handler.__dict__.update(self.__dict__)
-            getattr(handler, "do_" + self.command)()
-            return
-        if url.path == "/review":
-            query = (url.query + "&") if url.query else ""
-            self.send_headers(302, "text/plain", 0, {"Location": "/?" + query + "qc_view=review#hand-qc"})
-            return
+        if url.path.startswith("/api/metrics") or url.path in {
+            "/metrics",
+            "/metrics/",
+            "/metrics-ui.js",
+            "/metrics-ui.css",
+        }:
+            return self.metrics(url)
+        if url.path.startswith("/api/dispatch/") or url.path.startswith("/dispatch/"):
+            return self.dispatch_results(url)
+        for prefix, attribute, module, flag in (
+            ("/hand-qc/", "hand_qc_handler", "标注后量化", "--hand-qc-dir"),
+            ("/caption/", "caption_handler", "Caption", "--caption-dir"),
+        ):
+            if url.path == prefix[:-1]:
+                return self.send_headers(302, "text/plain", 0, {"Location": prefix})
+            if url.path.startswith(prefix):
+                handler_type = getattr(self.server, attribute)
+                if handler_type is None:
+                    if (attribute == "caption_handler" and self.server.dispatch_view.root is not None
+                            and url.path in {prefix, prefix + "review"} and self.command in {"GET", "HEAD"}):
+                        from .caption_index import render_caption_index
+
+                        payload = render_caption_index(self.server.dispatch_view).encode()
+                        self.send_headers(200, "text/html; charset=utf-8", len(payload), allow_same_origin_frame=True)
+                        if self.command != "HEAD":
+                            self.wfile.write(payload)
+                        return
+                    if url.path in {prefix, prefix + "review"} and self.command in {"GET", "HEAD"}:
+                        return self.empty_module(module, flag, "results")
+                    raise WebError(404, "尚未配置结果目录")
+                handler = handler_type.__new__(handler_type)
+                handler.__dict__.update(self.__dict__)
+                return getattr(handler, "do_" + self.command)()
+        if self.command not in {"GET", "HEAD"}:
+            raise WebError(404, "接口不存在；内容审核已退役")
         parts = unquote(url.path).strip("/").split("/")
         expected = parse_qs(url.query).get("snapshot", [None])[0]
         store = self.server.store
-        if self.command == "POST":
-            if parts != ["api", "review"]:
-                raise WebError(404, "接口不存在")
-            if not hmac.compare_digest(self.headers.get("X-Precheck-CSRF", ""), self.server.csrf):
-                raise WebError(403, "页面校验已失效，请重新打开工作台")
-            if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                raise WebError(415, "复核请求需要 JSON 格式")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as exc:
-                raise WebError(400, "请求长度无效") from exc
-            if not 0 < length <= 16384:
-                raise WebError(413, "复核请求过大或为空")
-            body = json.loads(self.rfile.read(length))
-            return self.json(store.review(body))
         if parts == ["api", "batch"]:
-            return self.json({**store.batch(), "csrf_token": self.server.csrf})
+            return self.json(store.batch())
         if len(parts) == 3 and parts[:2] == ["api", "report"]:
             return self.json(store.detail(parts[2], expected))
         if len(parts) == 2 and parts[0] == "media":
-            r = store.report(parts[1], expected)
-            if media_state(r) != "available":
-                raise WebError(409, "原视频缺失或大小已变化，请核对源文件后重新预检")
-            return self.file(Path(r["source"]["video_path"]), "video/mp4", ranges=True)
-        if len(parts) == 3 and parts[0] == "evidence" and parts[2].isdigit():
-            return self.file(store.evidence(parts[1], int(parts[2]), expected), "image/jpeg")
+            report = store.report(parts[1], expected)
+            try:
+                verify_source_identity(report["source"]["video_path"], report["source"]["sha256"])
+            except (ValueError, OSError) as exc:
+                raise WebError(409, "原片身份已改变，请重新扫描") from exc
+            return self.file(Path(report["source"]["video_path"]), "video/mp4", ranges=True)
         if len(parts) == 3 and parts[:2] == ["api", "export"]:
-            allowed = {"summary.csv", "reports.jsonl"} | {
+            allowed = {"summary.csv", "reports.jsonl", "technical.json", "cost.json"} | {
                 f"{kind}.{route}.jsonl"
-                for kind in ("accepted", "candidates", "pending", "exclude", "review", "error")
+                for kind in ("accepted", "candidates", "pending", "error", "review", "exclude")
                 for route in ROUTES
             }
             if parts[2] not in allowed:
-                raise WebError(404, "清单不存在")
-            with store.lock:
-                store.check_snapshot(expected)
-                return self.file(
-                    store.snapshot / parts[2],
-                    "application/octet-stream",
-                    extra={"Content-Disposition": f'attachment; filename="{parts[2]}"'},
-                )
+                raise WebError(404, "清单不存在或旧结果已清理")
+            store.check_snapshot(expected)
+            return self.file(store.snapshot / parts[2], "application/octet-stream")
         assets = {"/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css"}
-        if url.path in ("/", "/app.js"):
-            content = (UI / assets[url.path]).read_text()
-            if url.path == "/":
-                content = content.replace('<body>', f'<body data-default-module="{self.server.default_module}">', 1)
-                content = content.replace('</nav>', '<a id="nav-caption" class="nav-item" href="#caption">'
-                                          '<svg><use href="#i-film" /></svg><span>Caption 标注</span></a></nav>', 1)
-                content = content.replace('<div id="precheck-view">',
-                                          '<section id="caption-view" hidden><iframe id="caption-frame" '
-                                          'title="Caption 标注与人工复核" '
-                                          'style="width:100%;height:calc(100vh - 130px);border:0"></iframe></section>'
-                                          '<div id="precheck-view">', 1)
-                content = content.replace('<div class="module-tabs" role="group" aria-label="质检模块">',
-                                          '<div class="module-tabs" role="group" aria-label="质检模块">'
-                                          '<a id="module-caption" class="button" href="#caption">Caption 标注</a>', 1)
-            else:
-                content += "\n" + CAPTION_SHELL_SCRIPT.replace("CAPTION_ONLY_DEFAULT", str(self.server.caption_only).lower())
+        if url.path == "/":
+            content = (
+                (UI / "index.html")
+                .read_text()
+                .replace("<body>", f'<body data-default-module="{self.server.default_module}">', 1)
+            )
             payload = content.encode()
-            self.send_headers(200, "text/html; charset=utf-8" if url.path == "/" else "text/javascript; charset=utf-8",
-                              len(payload))
+            self.send_headers(200, "text/html; charset=utf-8", len(payload))
             if self.command != "HEAD":
                 self.wfile.write(payload)
             return
         if url.path in assets:
-            path = UI / assets[url.path]
-            return self.file(path, (mimetypes.guess_type(path)[0] or "text/plain") + "; charset=utf-8")
-        raise WebError(404, "页面不存在")
+            return self.file(
+                UI / assets[url.path],
+                (mimetypes.guess_type(assets[url.path])[0] or "text/plain") + "; charset=utf-8",
+            )
+        raise WebError(404, "页面不存在或旧结果已清理")
+
+    def metrics(self, url):
+        from ..metric_selection import handle_metrics
+
+        if not handle_metrics(self, self.server.metrics_store):
+            raise WebError(404, "选数接口不存在")
+
+    def dispatch_results(self, url):
+        """固定的只读结果接口；路径仅由账本登记和 job key 决定。"""
+        if self.command not in {"GET", "HEAD"}:
+            raise WebError(405, "派发结果回接仅供只读查看，不能提交修改或启动任务")
+        view = self.server.dispatch_view
+        try:
+            if url.path == "/api/dispatch/jobs":
+                query = parse_qs(url.query)
+                return self.json(
+                    view.listing(int(query.get("offset", ["0"])[0]), int(query.get("limit", ["100"])[0]))
+                )
+            match = re.fullmatch(r"/api/dispatch/jobs/([0-9a-f]{64})", url.path)
+            if match:
+                return self.json(view.detail(match.group(1)))
+            match = re.fullmatch(r"/dispatch/jobs/([0-9a-f]{64})/caption(/.*)", url.path)
+            if not match:
+                raise WebError(404, "派发结果入口不存在")
+            key, endpoint = match.groups()
+            job = view.job(key)
+            prefix = "/dispatch/jobs/" + key + "/caption"
+            query = parse_qs(url.query)
+            if any(name not in {"id", "run", "version", "quality", "mode"} for name in query):
+                raise WebError(400, "只读结果接口不接受文件路径或额外参数")
+            if endpoint == "/":
+                view.caption(job)
+                from ..caption.web import UI as caption_ui
+
+                nonce = secrets.token_urlsafe(20)
+                content = caption_ui.read_text().replace("/caption/", prefix + "/")
+                content = content.replace("<script>", f'<script nonce="{nonce}">')
+                content = content.replace("<h1>Caption 标注</h1>", "<h1>派发 Caption 结果 · 只读</h1>")
+                content = content.replace(
+                    "按动作看视频，核对英文描述和起止时间。",
+                    "只读查看登记区间的动作与原始时间；编辑和保存已关闭，标注后质量尚未验收。",
+                )
+                content = content.replace(
+                    "索引或源指纹未完成，报告仅供查看。",
+                    "该结果的原片播放时钟尚未完成映射，当前仅查看动作与原始时间。",
+                )
+                payload = content.encode()
+                self.send_headers(
+                    200,
+                    "text/html; charset=utf-8",
+                    len(payload),
+                    content_security_policy="default-src 'self'; script-src 'self' 'nonce-" + nonce + "'; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
+                    "connect-src 'self'; frame-ancestors 'self'",
+                    allow_same_origin_frame=True,
+                )
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+                return
+            sid, run_id = query.get("id", [None])[0], query.get("run", [None])[0]
+            if endpoint in {"/api/batch", "/api/progress"}:
+                run, results = view.caption(job, run_id=run_id)
+                return self.json(
+                    {
+                        "run_id": run.get("run_id"),
+                        "status": run.get("status"),
+                        "read_only": True,
+                        "csrf_token": None,
+                        "sessions": [
+                            {
+                                "session_id": identifier,
+                                "status": result.get("status"),
+                                "ready": True,
+                                "completed_windows": len(result.get("windows", [])),
+                                "total_windows": len(result.get("windows", [])),
+                            }
+                            for identifier, result in results.items()
+                        ],
+                    }
+                )
+            run, result = view.caption(job, sid, run_id)
+            if not isinstance(result, dict) or "source" not in result:
+                raise WebError(400, "请选择登记的 Caption 视频编号")
+            if endpoint == "/api/source":
+                # 原画的非零 PTS 在浏览器间不统一；只读回接不创建转封装缓存或猜测偏移。
+                can_play = abs(result["source"].get("start_s", 1.0)) < 1e-9
+                return self.json(
+                    {
+                        "run_id": run.get("run_id"),
+                        "read_only": True,
+                        "can_play": can_play,
+                        "result": result,
+                        "review": view.review(job, sid, result),
+                        "playback_note": "非零原始起点需另行验证浏览器时钟映射；此处不创建播放缓存。",
+                    }
+                )
+            if endpoint in {"/api/review", "/api/history"}:
+                return self.json(view.review(job, sid, result, history=endpoint.endswith("history")))
+            if endpoint == "/api/export":
+                mode = query.get("mode", ["raw"])[0]
+                if mode not in {"raw", "reviewed"}:
+                    raise WebError(400, "只支持模型原始结果或已有人工修订导出")
+                review = view.review(job, sid, result) if mode == "reviewed" else None
+                if review is not None and not review["revision"]:
+                    raise WebError(409, "当前结果没有已保存的人工修订，不能冒充已复核结果导出")
+                return self.json(
+                    {
+                        **result,
+                        "read_only": True,
+                        "export_kind": mode,
+                        "segments": review["segments"] if review is not None else result["segments"],
+                        "review_revision": review["revision"] if review is not None else None,
+                        "quality_accuracy_claim": False,
+                    }
+                )
+            if endpoint == "/api/playback":
+                return self.json(
+                    {
+                        "state": "failed",
+                        "error": "只读回接使用原画，不创建预览或修改标注目录。",
+                        "original_url": prefix
+                        + "/api/media?"
+                        + urlencode({"id": sid, "version": result["result_version"], "quality": "original"}),
+                        "preview_url": None,
+                    }
+                )
+            if endpoint == "/api/media":
+                if query.get("version", [result["result_version"]])[0] != result["result_version"]:
+                    raise WebError(409, "Caption 结果版本已变化，请刷新")
+                from ..contracts import file_digest
+
+                path = Path(result["source"]["video_path"]).resolve()
+                stat = path.stat()
+                signature = (
+                    str(path),
+                    stat.st_dev,
+                    stat.st_ino,
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                    job["entry"]["source_sha256"],
+                )
+                if signature not in self.server.dispatch_media_verified:
+                    if file_digest(path) != job["entry"]["source_sha256"] or path.stat() != stat:
+                        raise WebError(409, "登记原片已变化，拒绝播放")
+                    self.server.dispatch_media_verified.add(signature)
+                return self.file(path, "video/mp4", ranges=True)
+            raise WebError(404, "没有这个只读 Caption 接口")
+        except WebError:
+            raise
+        except (FileNotFoundError, KeyError) as exc:
+            raise WebError(404, str(exc)) from exc
+        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            raise WebError(409, "派发结果暂不可用：" + str(exc)) from exc
 
     def file(self, path, mime, *, ranges=False, extra=None):
         try:
@@ -423,58 +514,28 @@ class ReviewHandler(BaseHTTPRequestHandler):
             pass
         except WebError as exc:
             self.json({"error": exc.message}, exc.status)
-        except (ReviewConflict, RuntimeError) as exc:
+        except (RuntimeError, OSError) as exc:
             self.json({"error": str(exc)}, 409)
         except (ValueError, KeyError, TypeError) as exc:
             self.json({"error": str(exc)}, 400)
-        except OSError:
-            self.json({"error": "文件读取失败，请核对源文件和预检目录"}, 409)
 
     do_GET = handle_request
     do_HEAD = handle_request
     do_POST = handle_request
 
 
-CAPTION_SHELL_SCRIPT = """
-const hasInitialCaptionRun = location.hash === '#caption' && !new URLSearchParams(location.search).has('qc_view');
-function showCaptionModule() {
-  const caption = location.hash === '#caption';
-  document.getElementById('caption-view').hidden = !caption;
-  document.getElementById('nav-caption').classList.toggle('active', caption);
-  document.getElementById('module-caption').classList.toggle('active', caption);
-  document.getElementById('module-caption').setAttribute('aria-pressed', String(caption));
-  const frame = document.getElementById('caption-frame');
-  if (caption) {
-    document.getElementById('precheck-view').hidden = true;
-    document.getElementById('hand-qc-view').hidden = true;
-    document.getElementById('module-title').textContent = 'Caption 标注';
-    for (const id of ['nav-all', 'nav-review', 'nav-hand-qc', 'module-precheck', 'module-hand-qc']) {
-      document.getElementById(id).classList.remove('active');
-    }
-    document.getElementById('module-precheck').setAttribute('aria-pressed', 'false');
-    document.getElementById('module-hand-qc').setAttribute('aria-pressed', 'false');
-    document.querySelectorAll('#precheck-view video').forEach(v => v.pause());
-    const handFrame = document.getElementById('hand-qc-frame');
-    if (handFrame.contentWindow) handFrame.contentWindow.postMessage({type:'qc-pause'}, location.origin);
-    if (!frame.getAttribute('src')) {
-      const params = new URLSearchParams(location.search);
-      const target = new URL('/caption/', location.origin);
-      if (params.has('run') && hasInitialCaptionRun) target.searchParams.set('run', params.get('run'));
-      frame.src = target.pathname + target.search;
-    }
-  } else if (frame.contentWindow) {
-    frame.contentWindow.postMessage({type:'caption-pause'}, location.origin);
-  }
-}
-const preCaptionRenderOverview = renderOverview;
-renderOverview = function() { preCaptionRenderOverview(); showCaptionModule(); };
-window.addEventListener('hashchange', showCaptionModule);
-if (CAPTION_ONLY_DEFAULT && !location.hash) location.hash = 'caption';
-showCaptionModule();
-"""
-
-
-def serve(root=None, host="127.0.0.1", port=8766, hand_qc_root=None, caption_root=None):
-    with ReviewServer(root, host, port, hand_qc_root, caption_root) as server:
-        print(f"质检工作台：http://{host}:{server.server_port}，按 Ctrl+C 停止", flush=True)
+def serve(
+    root=None,
+    host="127.0.0.1",
+    port=8766,
+    hand_qc_root=None,
+    caption_root=None,
+    dispatch_dir=None,
+    *,
+    analysis_root=None,
+):
+    with ReviewServer(
+        root, host, port, hand_qc_root, caption_root, dispatch_dir, analysis_root=analysis_root
+    ) as server:
+        print(f"量化工作台：http://{host}:{server.server_port}", flush=True)
         server.serve_forever()

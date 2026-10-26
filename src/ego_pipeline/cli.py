@@ -49,45 +49,59 @@ def _parser() -> argparse.ArgumentParser:
     caption_eval.add_argument("--prediction", action="append", required=True, help="caption 输出目录，可重复")
     caption_eval.add_argument("--gold", help="人工动作区间与各版本复核记录 JSON")
     caption_eval.add_argument("--output", required=True)
-    hand_qc = sub.add_parser("hand-qc", help="独立检查已有手部标注，不修改源数据")
+    hand_qc = sub.add_parser("hand-qc", help="量化已有手部与相机标注，不修改源数据")
     hand_qc.add_argument("--manifest", required=True, help="含 id、video_path、hands_path 的 JSONL")
     hand_qc.add_argument("--config", help="手部质检 JSON/YAML 配置")
     hand_qc.add_argument("--output", required=True)
-    hand_qc_web = sub.add_parser("hand-qc-web", help="打开统一质检工作台（兼容手部质检入口）")
+    hand_qc_web = sub.add_parser("hand-qc-web", help="打开标注后量化、回放与条件选数工作台")
     hand_qc_web.add_argument("--run-dir", required=True)
     hand_qc_web.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
     hand_qc_web.add_argument("--port", type=int, default=8766)
     hand_qc_web.add_argument("--precheck-dir", help="同时加载已有原始视频预检结果")
-    hand_qc_eval = sub.add_parser("hand-qc-evaluate", help="用人工复核区间评估问题检出效果")
-    hand_qc_eval.add_argument("--run-dir", required=True)
-    hand_qc_eval.add_argument("--labels", help="外部复核 JSONL；省略时使用页面保存的复核")
-    hand_qc_eval.add_argument("--output", required=True)
-    hand_qc_eval.add_argument("--calibrate", action="store_true", help="只在完整人工审核的校准组扫描阈值")
-    hand_qc_eval.add_argument("--threshold-config", help="用冻结阈值重评缓存指标，无需重新运行检查")
-    precheck = sub.add_parser("precheck", help="独立预检原始视频，不启动标注")
+    hand_qc_web.add_argument("--dispatch-dir", help="本次小批共享派发账本与下游结果目录")
+    hand_qc_web.add_argument("--analysis-root", help="显式允许读取预检证据的分析分片根目录")
+    precheck = sub.add_parser("precheck", help="检查媒体技术条件并记录原始数值，不启动标注")
     inputs = precheck.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input-dir", help="递归扫描本地 MP4 目录")
     inputs.add_argument("--manifest", help="JSONL 视频清单，最少包含 video_path")
     precheck.add_argument("--config", help="独立预检 JSON/YAML 配置")
     precheck.add_argument("--output", required=True)
     precheck.add_argument("--force", action="store_true", help="重新检测，不复用指标缓存")
-    precheck_review = sub.add_parser("precheck-review", help="导入原始视频预检复核结果")
-    precheck_review.add_argument("--run-dir", required=True)
-    precheck_review.add_argument("--reviews", required=True, help="复核 JSONL 文件")
-    precheck_eval = sub.add_parser("precheck-evaluate", help="按人工标签评估预检误筛和费用")
-    precheck_eval.add_argument("--run-dir", required=True)
-    precheck_eval.add_argument("--labels", required=True)
-    precheck_eval.add_argument("--output", required=True)
-    precheck_verify = sub.add_parser("precheck-verify", help="提交前核对分用途通过清单")
+    precheck_verify = sub.add_parser("precheck-verify", help="提交前核对分用途技术通过清单")
     precheck_verify.add_argument("--manifest", required=True)
     precheck_verify.add_argument("--route", choices=("handpose", "caption"), required=True)
     precheck_verify.add_argument("--config", required=True)
-    precheck_web = sub.add_parser("precheck-web", help="打开原始视频质检与人工复核工作台")
+    dispatch = sub.add_parser("precheck-dispatch", help="验真当前v2区间清单并自动派发；账本防止重复送标")
+    dispatch.add_argument("--run-dir", required=True)
+    dispatch.add_argument("--config", required=True)
+    dispatch.add_argument("--output", required=True)
+    dispatch.add_argument("--geometry-config")
+    dispatch.add_argument("--caption-config")
+    dispatch.add_argument("--max-workers", type=int, default=2)
+    dispatch.add_argument("--prepare-only", action="store_true", help="保存准入回执与预留，不启动下游")
+    dispatch_worker = sub.add_parser("precheck-dispatch-worker", help=argparse.SUPPRESS)
+    dispatch_worker.add_argument("--output", required=True)
+    dispatch_worker.add_argument("--job-key", required=True)
+    dispatch_retry = sub.add_parser("precheck-dispatch-retry", help="显式重试失败预留，追加审计并保留原输出")
+    dispatch_retry.add_argument("--output", required=True)
+    dispatch_retry.add_argument("--job-key", required=True)
+    dispatch_retry.add_argument("--downstream-config", help="新的私有下游配置；旧文件不改写")
+    dispatch_retry.add_argument("--run-dir", help="显式换成当前预检快照，须与 --precheck-config 同时指定")
+    dispatch_retry.add_argument("--precheck-config")
+    dispatch_retry.add_argument("--max-workers", type=int)
+    dispatch_retry.add_argument("--execute", action="store_true", help="登记重试后启动已获准的待执行预留")
+    dispatch_retire = sub.add_parser("precheck-dispatch-retire", help="验真新快照后显式替换从未启动的旧区间预留")
+    dispatch_retire.add_argument("--output", required=True)
+    dispatch_retire.add_argument("--run-dir", required=True)
+    dispatch_retire.add_argument("--config", required=True)
+    precheck_web = sub.add_parser("precheck-web", help="打开技术检查、量化指标与条件选数工作台")
     precheck_web.add_argument("--run-dir", help="含 latest.json 的预检输出目录；也可仅加载 --caption-dir")
     precheck_web.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
     precheck_web.add_argument("--port", type=int, default=8766)
     precheck_web.add_argument("--hand-qc-dir", help="手部标注质检目录；默认使用预检目录下的 hand-qc")
     precheck_web.add_argument("--caption-dir", help="独立 caption 结果目录，可单独加载")
+    precheck_web.add_argument("--dispatch-dir", help="本次小批共享派发账本与下游结果目录")
+    precheck_web.add_argument("--analysis-root", help="显式允许读取预检证据的分析分片根目录")
     demo = sub.add_parser("demo", help="生成明确标注的合成工程样例")
     demo.add_argument("--output", required=True)
     demo.add_argument("--seconds", type=int, default=4)
@@ -176,15 +190,6 @@ def main(argv: list[str] | None = None) -> int:
                                  output=args.output, config=load_settings(args.config), force=args.force)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 1 if any(r["error"] for r in result["routes"].values()) else 0
-        elif args.command == "precheck-review":
-            from .precheck.service import import_reviews
-
-            print(json.dumps(import_reviews(args.run_dir, args.reviews), ensure_ascii=False, indent=2))
-        elif args.command == "precheck-evaluate":
-            from .precheck.evaluation import save_evaluation
-
-            result = save_evaluation(args.run_dir, args.labels, args.output)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "precheck-verify":
             from .precheck.service import read_jsonl, verify_admission
             from .precheck.settings import load_settings
@@ -197,7 +202,30 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "precheck-web":
             from .precheck.web import serve
 
-            serve(args.run_dir, args.host, args.port, args.hand_qc_dir, args.caption_dir)
+            serve(args.run_dir, args.host, args.port, args.hand_qc_dir, args.caption_dir,
+                  **({"dispatch_dir": args.dispatch_dir} if args.dispatch_dir else {}),
+                  **({"analysis_root": args.analysis_root} if args.analysis_root else {}))
+        elif args.command == "precheck-dispatch":
+            from .precheck.dispatch import dispatch_once
+
+            print(json.dumps(dispatch_once(args.run_dir, args.config, args.output,
+                geometry_config=args.geometry_config, caption_config=args.caption_config,
+                max_workers=args.max_workers, launch=not args.prepare_only), ensure_ascii=False, indent=2))
+        elif args.command == "precheck-dispatch-worker":
+            from .precheck.dispatch import run_worker
+
+            print(json.dumps(run_worker(args.output, args.job_key), ensure_ascii=False))
+        elif args.command == "precheck-dispatch-retry":
+            from .precheck.dispatch import retry_job
+
+            print(json.dumps(retry_job(args.output, args.job_key, downstream_config=args.downstream_config,
+                run_dir=args.run_dir, precheck_config=args.precheck_config,
+                max_workers=args.max_workers, launch=args.execute), ensure_ascii=False, indent=2))
+        elif args.command == "precheck-dispatch-retire":
+            from .precheck.dispatch import retire_unstarted_reservations
+
+            print(json.dumps(retire_unstarted_reservations(args.output, args.run_dir, args.config),
+                             ensure_ascii=False, indent=2))
         elif args.command == "hand-qc":
             from .hand_qc.service import run as run_hand_qc
             from .hand_qc.settings import load as load_hand_qc
@@ -208,13 +236,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "hand-qc-web":
             from .precheck.web import serve
 
-            serve(args.precheck_dir, args.host, args.port, args.run_dir)
-        elif args.command == "hand-qc-evaluate":
-            from .hand_qc.evaluation import evaluate as evaluate_hand_qc
-
-            print(json.dumps(evaluate_hand_qc(args.run_dir, args.labels, args.output,
-                                             calibrate=args.calibrate, threshold_config=args.threshold_config),
-                             ensure_ascii=False, indent=2))
+            serve(args.precheck_dir, args.host, args.port, args.run_dir,
+                  **({"dispatch_dir": args.dispatch_dir} if args.dispatch_dir else {}),
+                  **({"analysis_root": args.analysis_root} if args.analysis_root else {}))
         elif args.command == "doctor":
             data = {
                 "python": sys.version.split()[0],

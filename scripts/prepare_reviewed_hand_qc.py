@@ -13,14 +13,12 @@ from pathlib import Path
 
 import numpy as np
 
-from ego_pipeline.contracts import Task, digest, file_digest
+from ego_pipeline.contracts import Task, digest, file_digest, validate_allowed_intervals
 from ego_pipeline.geometry import load_camera_track, load_hand_track
-from ego_pipeline.precheck.policy import review_kind, reviewable
 from ego_pipeline.precheck.settings import load_settings
 from ego_pipeline.store import TaskStore
 from ego_pipeline.video_segments import segment_index
 
-RECEIPT_SCHEMA = "ego.handpose.precheck-admission.v1"
 IMPORT_SCHEMA = "ego.reviewed_hand_qc_import.v1"
 
 
@@ -38,6 +36,13 @@ def local_path(value):
     path = Path(value).resolve()
     require(path.is_file(), f"缺少证据或产物：{path}")
     return path
+
+
+def submitted_settings(path, expected_key):
+    """Only the current technical recipe can authorize new imports."""
+    config = load_settings(path)
+    require(digest(config) == expected_key, "准入回执与提交时的冻结配置身份不一致")
+    return config
 
 
 class Evidence:
@@ -75,62 +80,96 @@ class Evidence:
 
 def admitted_sources(path, evidence):
     receipt = evidence.json(path)
-    require(receipt.get("schema_version") == RECEIPT_SCHEMA and receipt.get("route") == "handpose",
-            "必须提供已核验的 handpose 准入回执")
-    require(re.fullmatch(r"[0-9a-f]{32}", receipt.get("admission_id", "")) is not None,
-            "准入回执缺少有效 admission_id")
-    require(timestamp(receipt.get("verified_at")), "准入回执缺少有效核验时间")
+    require(receipt.get("schema_version") == "ego.handpose.precheck-admission.v2",
+            "只接受新版技术准入回执；旧内容预检结果已退役")
+    return admitted_interval_sources(receipt, evidence)
+
+
+def admitted_interval_sources(receipt, evidence):
+    """核对提交时的 v2 区间证明，不把后来的复核状态倒写到历史提交。"""
+    require(receipt.get("route") == "handpose"
+            and re.fullmatch(r"[0-9a-f]{32}", receipt.get("admission_id", "")) is not None
+            and timestamp(receipt.get("verified_at")), "v2 准入回执身份无效")
     records = receipt.get("records")
     require(isinstance(records, list) and records and type(receipt.get("verified")) is int
-            and receipt["verified"] == len(records), "准入回执的核验数量不一致")
+            and receipt["verified"] == len(records), "v2 准入回执数量不一致")
     config_path, manifest = local_path(receipt["precheck_config"]), local_path(receipt["manifest"])
     require(evidence.sha(config_path) == receipt.get("precheck_config_sha256")
-            and evidence.sha(manifest) == receipt.get("manifest_sha256"), "准入配置或通过清单已变化")
-    config = load_settings(config_path)
+            and evidence.sha(manifest) == receipt.get("manifest_sha256"), "v2 准入清单或配置已变化")
+    config = submitted_settings(config_path, receipt.get("settings_key"))
     require(config["mode"] == "enforce" and digest(config) == receipt.get("settings_key"),
-            "准入回执必须绑定 enforce 配置")
+            "v2 准入配置不一致")
     entries = [json.loads(line) for line in manifest.read_text().splitlines() if line.strip()]
-    require(len(entries) == len(records), "准入清单和回执数量不一致")
-    by_id, snapshots = {}, set()
+    require(len(entries) == len(records), "v2 清单和回执数量不一致")
+    by_id, seen, snapshots = {}, set(), set()
     for entry, record in zip(entries, records, strict=True):
-        sid = record.get("source_id")
+        sid, eid = record.get("source_id"), record.get("entry_id")
         require(isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", sid)
-                and sid not in by_id, "准入 source_id 无效或重复")
+                and isinstance(eid, str) and eid and eid not in seen, "v2 准入标识无效或重复")
+        seen.add(eid)
         require(all(record.get(k) == v for k, v in entry.items())
-                and record.get("schema_version") == "ego.precheck.v1"
+                and record.get("schema_version") == "ego.precheck.v2"
                 and record.get("route") == "handpose" and record.get("decision") == "pass",
-                "准入清单与回执记录不一致")
+                "v2 准入记录不一致")
         snapshot = Path(record["snapshot"]).resolve()
         snapshots.add(snapshot)
         report_path = local_path(record["report_path"])
-        require(report_path == (snapshot / "reports" / (sid + ".json")).resolve(), "准入报告路径不一致")
+        require(report_path == (snapshot / "reports" / (sid + ".json")).resolve()
+                and evidence.sha(report_path) == record.get("report_sha256"), "v2 准入报告身份不一致")
         report = evidence.json(report_path)
-        require(evidence.json(snapshot / "config.json") == config, "准入快照配置不一致")
+        require(evidence.json(snapshot / "config.json") == config, "v2 快照配置不一致")
         source = report["source"]
-        quality = report["routes"]["handpose"]
+        parent = record.get("admission_parent")
+        target_id = parent.get("interval_id") if isinstance(parent, dict) else record.get("interval_id")
+        matches = [item for item in report["routes"]["handpose"].get("intervals", [])
+                   if item.get("interval_id") == target_id]
+        require(len(matches) == 1 and matches[0].get("decision") == "pass"
+                and matches[0] == record.get("technical_result"), "v2 获准父区间与报告不一致")
+        if parent is not None:
+            from ego_pipeline.precheck.output import PARENT_FIELDS, admission_record, derived_admission_record
+
+            require(isinstance(parent, dict) and set(parent) == set(PARENT_FIELDS), "v2 父区间引用无效")
+            authorized = admission_record(report, "handpose", snapshot, matches[0])
+            require(parent == {key: authorized[key] for key in PARENT_FIELDS}, "v2 父区间引用与报告不一致")
+            archive = report.get("analysis_artifacts", {})
+            archive_root = Path(archive.get("directory", "")).resolve()
+            require(bool(archive.get("files")), "v2 派生区间缺少源帧证据")
+            for name, sha in archive["files"].items():
+                artifact = (archive_root / name).resolve()
+                require(artifact.is_relative_to(archive_root) and evidence.sha(artifact) == sha,
+                        "v2 派生区间源帧证据已变化")
+            frames = record.get("source_frame_range")
+            require(isinstance(frames, list) and len(frames) == 2, "v2 子区间源帧范围无效")
+            require(entry == derived_admission_record(authorized, report, *frames)
+                    and record.get("technical_result_scope") == "authorized_parent_interval",
+                    "v2 派生送标区间超出父授权或证据不一致")
+        else:
+            require(all(matches[0].get(k) == record.get(k)
+                        for k in ("start_s", "end_s", "source_frame_range")), "v2 获准区间与报告不一致")
         require(source["source_id"] == sid and source["video_path"] == record["video_path"]
                 and source["sha256"] == record.get("source_sha256")
                 and report["report_id"] == record.get("report_id")
                 and report["analysis_key"] == record.get("analysis_key")
-                and report["policy_key"] == record.get("policy_key") == digest(config["rules"])
-                and report["rules_revision"] == record.get("rules_revision") == config["rules"]["revision"]
-                and quality == record.get("quality_decision") and quality.get("decision") == "pass"
+                # The stored receipt/report bind the submission-time policy. Recomputing
+                # its code hash here would invalidate real results after every release.
+                and report["policy_key"] == record.get("policy_key")
+                and report["rules_revision"] == record.get("rules_revision") == config["technical_revision"]
                 and source.get("provenance", {}) == record.get("provenance", {})
-                and reviewable(report, "handpose"), "准入回执与完整质检报告不一致")
-        review = quality.get("review", {})
-        kind = review_kind(review)
-        require(review.get("route") == "handpose" and review.get("decision") == "pass"
-                and review.get("report_id") == report["report_id"]
-                and review.get("source_sha256") == source["sha256"]
-                and review.get("rules_revision") == report["rules_revision"]
-                and timestamp(review.get("reviewed_at")) and review["reviewed_at"] <= receipt["verified_at"]
-                and all(isinstance(review.get(k), str) and review[k].strip()
-                        for k in ("review_id", "reviewer", "evidence")), "缺少可追溯的 AI 或人工通过记录")
+                and record.get("validation_status") == "engineering_only", "v2 源或策略身份不一致")
         video = local_path(record["video_path"])
         require(evidence.sha(video) == source["sha256"], "原片已变化，不能导入标注")
-        by_id[sid] = {"record": record, "report": report, "video": str(video), "review_kind": kind,
-                      "report_sha256": evidence.sha(report_path)}
-    require(len(snapshots) == 1, "准入回执不能混合多个快照")
+        proof = by_id.setdefault(sid, {"record": record, "records": [], "report": report,
+            "video": str(video), "admission_basis": "technical",
+            "report_sha256": evidence.sha(report_path)})
+        require(proof["record"]["source_sha256"] == record["source_sha256"]
+                and proof["report_sha256"] == record["report_sha256"], "v2 同源区间身份不一致")
+        proof["records"].append(record)
+    require(len(snapshots) == 1, "v2 准入回执不能混合快照")
+    for proof in by_id.values():
+        proof["allowed_intervals"] = sorted(({key: record[key] for key in
+            ("entry_id", "interval_id", "start_s", "end_s", "source_frame_range")}
+            for record in proof["records"]), key=lambda row: row["start_s"])
+        validate_allowed_intervals(proof["allowed_intervals"])
     return receipt, by_id
 
 
@@ -184,6 +223,16 @@ def clip_row(cid, sid, result, plan, proof, receipt, receipt_path, tasks, eviden
     provenance_path = tasks.artifact(task.key, "provenance")
     provenance = evidence.json(provenance_path)
     clip = inputs["session"]["clip"]
+    if "records" in proof:
+        candidates = [record for record in proof["records"]
+                      if record["interval_id"] == clip.get("admission_interval", {}).get("interval_id")]
+        require(len(candidates) == 1, "标注片段没有对应的区间准入证明")
+        record = candidates[0]
+        require(record["source_frame_range"][0] <= clip["frame_start"] < clip["frame_end"]
+                <= record["source_frame_range"][1]
+                and record["start_s"] <= clip["start_s"] < clip["end_s"] <= record["end_s"],
+                "标注片段超出获准区间")
+        proof = {**proof, "record": record, "admission_basis": "technical"}
     require(clip == result.get("clip") == provenance["session"]["clip"]
             and provenance["session"] == inputs["session"] and clip["clip_id"] == cid
             and clip["source_id"] == sid and clip["coordinate_scope"] == "independent_clip"
@@ -262,25 +311,33 @@ def clip_row(cid, sid, result, plan, proof, receipt, receipt_path, tasks, eviden
             "平滑结果改变了有效性或尺度契约")
     metadata = proof["record"].get("provenance", {}).get("metadata", {})
     source_status = summary["sources"][sid]["status"]
-    return {"id": cid, "recording_id": sid, "video_id": sid, "video_path": proof["video"],
+    return {"id": cid, "recording_id": sid, "video_id": metadata.get("video_id", sid), "video_path": proof["video"],
             "hands_path": hands_path, "raw_hands_path": raw_path, "calibration_path": calibration_path,
             "camera_path": camera_path, "clip": clip,
             "category": [metadata[k] for k in ("level1", "level2") if metadata.get(k)],
             "source_provenance": proof["record"].get("provenance", {}),
-            "precheck_admission": {"schema_version": RECEIPT_SCHEMA, "receipt_path": str(receipt_path),
+            "provenance": proof["record"].get("provenance", {}),
+            "import_id": proof["record"].get("provenance", {}).get("catalog_import_id"),
+            "source_sha256": proof["record"]["source_sha256"],
+            "precheck_admission": {"schema_version": receipt["schema_version"], "receipt_path": str(receipt_path),
                 "receipt_sha256": evidence.sha(receipt_path), "admission_id": receipt["admission_id"],
                 "verified_at": receipt["verified_at"], "snapshot": proof["record"]["snapshot"],
-                "settings_key": receipt["settings_key"], "quality_decision_scope": "at_submission",
-                "current_review_status": "not_checked",
+                "settings_key": receipt["settings_key"], "scope": "technical_at_submission",
                 "source_id": sid, "source_sha256": proof["record"]["source_sha256"],
                 "report_id": proof["record"]["report_id"], "report_path": proof["record"]["report_path"],
-                "report_sha256": proof["report_sha256"], "review_kind": proof["review_kind"],
-                "quality_decision": proof["record"]["quality_decision"]},
+                "report_sha256": proof["report_sha256"], "admission_basis": "technical",
+                **{k: proof["record"][k] for k in ("entry_id", "interval_id", "start_s", "end_s",
+                    "source_frame_range", "admission_basis", "validation_status")
+                   if k in proof["record"]}},
             "annotation_import": {"schema_version": IMPORT_SCHEMA, "run_dir": str(run_root),
                 "run_id": summary["run_id"], "task_key": task.key, "attempt_id": committed["attempt_id"],
                 "export_provenance_path": provenance_path, "export_provenance_sha256": evidence.sha(provenance_path),
                 "batch_finished": True, "source_status": source_status,
-                "source_complete": source_status == "succeeded",
+                "source_complete": source_status == "succeeded" and ("allowed_intervals" not in proof
+                    or sum(r["source_frame_range"][1] - r["source_frame_range"][0]
+                           for r in proof["allowed_intervals"]) == source_index["frame_count"]),
+                "processing_scope": "admitted_intervals" if "allowed_intervals" in proof else "full_source",
+                "admitted_intervals_complete": source_status == "succeeded",
                 "batch_status": "complete" if all(s["status"] == "succeeded"
                     for s in summary["sources"].values()) else "partial",
                 "is_ground_truth": False, "annotation_quality_accepted": False}}
@@ -316,12 +373,30 @@ def prepare(run_dir, admission_receipt, output):
                 and set(source["clip_ids"]) == set(plan["clips"])
                 and len(source["clip_ids"]) == len(set(source["clip_ids"])), "最终叶子片段集合不一致")
         full_index = evidence.json(local_path(plan["source_index_path"]))
-        next_source_frame = 0
-        for clip in sorted(plan["segments"], key=lambda c: c["frame_start"]):
-            require(clip["frame_start"] == next_source_frame, "原片叶子计划存在重叠或漏帧")
-            segment_index(full_index, clip)
-            next_source_frame = clip["frame_end"]
-        require(next_source_frame == full_index["frame_count"], "原片叶子计划未完整覆盖原片")
+        allowed = admitted[sid].get("allowed_intervals")
+        if allowed is None:
+            next_source_frame = 0
+            for clip in sorted(plan["segments"], key=lambda c: c["frame_start"]):
+                require(clip["frame_start"] == next_source_frame, "原片叶子计划存在重叠或漏帧")
+                segment_index(full_index, clip)
+                next_source_frame = clip["frame_end"]
+            require(next_source_frame == full_index["frame_count"], "原片叶子计划未完整覆盖原片")
+        else:
+            require(plan.get("allowed_intervals") == allowed, "片段计划的区间白名单与准入不一致")
+            checked = 0
+            for interval in allowed:
+                next_source_frame = interval["source_frame_range"][0]
+                children = sorted((clip for clip in plan["segments"]
+                    if clip.get("admission_interval") == interval), key=lambda clip: clip["frame_start"])
+                for clip in children:
+                    require(clip["frame_start"] == next_source_frame
+                            and clip["frame_end"] <= interval["source_frame_range"][1],
+                            "获准区间叶子计划存在重叠、漏帧或越界")
+                    segment_index(full_index, clip)
+                    next_source_frame = clip["frame_end"]
+                    checked += 1
+                require(next_source_frame == interval["source_frame_range"][1], "获准区间叶子计划覆盖不足")
+            require(checked == len(plan["segments"]), "原片计划含未获准片段")
         for cid in sorted(source["clip_ids"], key=lambda k: plan["clips"][k]["frame_start"]):
             require(cid not in leaves, "不同原片重复引用同一叶子片段")
             leaves.add(cid)
