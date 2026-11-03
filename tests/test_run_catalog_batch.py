@@ -463,3 +463,21 @@ def test_no_owned_jobs_never_acquires_shared_dispatch_write_lock(inputs, monkeyp
     monkeypatch.setattr(runner.dispatch, "launch_pending", lambda *a, **k: pytest.fail("no owned jobs must not launch"))
     state = runner.execute_plan(runner.make_plan(**inputs), poll_seconds=.001)
     assert state["batch_complete"]
+
+
+def test_resume_skips_full_rehash_only_while_file_stamps_match(inputs, monkeypatch):
+    import os
+
+    plan = runner.make_plan(**inputs)
+    assert runner.execute_plan(plan, poll_seconds=.001)["batch_complete"]
+    hashed = []
+    real = runner.verify_source_identity
+    monkeypatch.setattr(runner, "verify_source_identity", lambda path, sha: hashed.append(path) or real(path, sha))
+    assert runner.execute_plan(plan, poll_seconds=.001)["batch_complete"]
+    assert hashed == []
+    # 内容不变但元信息变化（如被重新拷贝）时，必须回到完整整读验真。
+    video = Path(runner.read_jsonl(inputs["manifest"])[0]["video_path"])
+    stat = video.stat()
+    os.utime(video, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert runner.execute_plan(plan, poll_seconds=.001)["batch_complete"]
+    assert hashed == [str(video)]

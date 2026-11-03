@@ -302,3 +302,42 @@ def test_interrupted_quantification_without_commit_is_not_automatically_recomput
     run = consumer.Consumer(batch.plan(), min_free_gb=0)
     run.persist(job["key"], {"status": "running", "phase": "quantify"})
     assert run.cycle()["counts"] == {"failed": 1} and not batch.calls["qc"]
+
+
+def _make_partial(batch, job, *, delivery_ok=True):
+    """把已登记作业改写为：一个成功片段 + 一个确定性样本拒绝片段。"""
+    error = {"status": "failed", "failure_kind": "sample_rejected", "error_code": "droid_insufficient_keyframes",
+             "retryable": False, "task_key": "f" * 64}
+    summary = consumer._json(job["annotations"] / "latest-run.json")
+    sid = job["payload"]["entry"]["source_id"]
+    ok = next(iter(summary["sessions"]))
+    summary["sessions"]["rejected"] = {**error, "errors": [error], "clip": {"start_s": .5, "end_s": 1.}}
+    summary["sources"] = {sid: {"source_id": sid, "status": "partial_success", "clip_ids": [ok, "rejected"]}}
+    summary.update(succeeded=1, failed=1, failed_sources=0, not_started=0, incomplete=0)
+    write_json(job["annotations"] / "latest-run.json", summary)
+    delivery = consumer.geometry_outcome(summary)
+    assert delivery["outcome"] == "partial"
+    if not delivery_ok:
+        delivery = {**delivery, "rejected_clips": []}
+    write_json(job["directory"] / "result.json",
+               {"status": "partial", "summary": summary, "annotation_started": True, "delivery": delivery})
+    with sqlite3.connect(batch.ledger / "dispatch.sqlite") as db:
+        db.execute("UPDATE jobs SET state='partial' WHERE job_key=?", (job["key"],))
+
+
+def test_partial_job_quantifies_successful_clips(batch, monkeypatch):
+    job = batch.register()
+    _make_partial(batch, job)
+    real = consumer.prepare
+    monkeypatch.setattr(consumer, "prepare", lambda *a: {**real(*a), "batch_status": "partial"})
+    assert consumer.Consumer(batch.plan(), min_free_gb=0).cycle()["counts"] == {"complete": 1}
+    assert len(batch.calls["qc"]) == 1
+
+
+def test_partial_job_with_forged_delivery_is_not_consumed(batch, monkeypatch):
+    job = batch.register()
+    _make_partial(batch, job, delivery_ok=False)
+    real = consumer.prepare
+    monkeypatch.setattr(consumer, "prepare", lambda *a: {**real(*a), "batch_status": "partial"})
+    assert consumer.Consumer(batch.plan(), min_free_gb=0).cycle()["counts"] == {"not_consumed": 1}
+    assert not batch.calls["qc"]

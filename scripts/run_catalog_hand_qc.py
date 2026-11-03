@@ -23,6 +23,7 @@ from ego_pipeline.contracts import digest, file_digest
 from ego_pipeline.hand_qc import SCHEMA
 from ego_pipeline.hand_qc import service as hand_qc
 from ego_pipeline.hand_qc.settings import load as load_qc_config
+from ego_pipeline.precheck.dispatch import DELIVERED_STATES, geometry_outcome
 from ego_pipeline.precheck.dispatch_view import DispatchView
 from ego_pipeline.precheck.settings import load_settings
 from ego_pipeline.store import write_json
@@ -174,8 +175,8 @@ class Consumer:
 
     def job_evidence(self, key):
         job = self.view.job(key)
-        if job["route"] != "handpose" or job["state"] != "complete":
-            raise ValueError("只消费账本中的完整 Handpose 作业")
+        if job["route"] != "handpose" or job["state"] not in DELIVERED_STATES:
+            raise ValueError("只消费账本中已交付的 Handpose 作业")
         self.view.receipt(job)
         payload = job["payload"]
         files = []
@@ -190,16 +191,24 @@ class Consumer:
         latest = _inside(annotations, annotations / "latest-run.json")
         result_path = _inside(job["directory"], job["directory"] / "result.json")
         summary, result = _json(latest), _json(result_path)
-        if result.get("status") != "complete" or result.get("summary") != summary:
+        if result.get("status") != job["state"] or result.get("summary") != summary:
             raise ValueError("账本完成结果与原标注摘要不一致")
-        leaves = [s for s in summary.get("sessions", {}).values() if not s.get("superseded_by_split")]
-        sources = summary.get("sources", {})
-        if (summary.get("scheduler") != "long_video" or summary.get("termination_reason") != "completed"
-                or not summary.get("finished_at") or not leaves or not sources
-                or any(s.get("status") != "succeeded" for s in leaves)
-                or any(s.get("status") != "succeeded" for s in sources.values())
-                or any(summary.get(n, 0) for n in ("failed", "failed_sources", "incomplete", "not_started"))):
+        if summary.get("scheduler") != "long_video":
             raise NotReady("partial_or_unfinished_annotation")
+        if job["state"] == "partial":
+            # 部分交付只在剩余片段全是确定性样本拒绝时成立；成功片段照常量化。
+            delivery = geometry_outcome(summary)
+            if delivery["outcome"] != "partial" or result.get("delivery") != delivery:
+                raise NotReady("partial_or_unfinished_annotation")
+        else:
+            leaves = [s for s in summary.get("sessions", {}).values() if not s.get("superseded_by_split")]
+            sources = summary.get("sources", {})
+            if (summary.get("termination_reason") != "completed"
+                    or not summary.get("finished_at") or not leaves or not sources
+                    or any(s.get("status") != "succeeded" for s in leaves)
+                    or any(s.get("status") != "succeeded" for s in sources.values())
+                    or any(summary.get(n, 0) for n in ("failed", "failed_sources", "incomplete", "not_started"))):
+                raise NotReady("partial_or_unfinished_annotation")
         receipts = sorted((annotations / "precheck-admissions").glob("*.json"))
         if len(receipts) != 1:
             raise NotReady("需要唯一的标注提交技术准入回执")
@@ -281,7 +290,7 @@ class Consumer:
             candidate = manifest if not manifest.exists() else job_root / (".manifest-verify-" + uuid.uuid4().hex)
             try:
                 prepared = prepare(job["annotations"], receipt, candidate)
-                if prepared.get("batch_status") != "complete":
+                if prepared.get("batch_status") != job["state"]:
                     raise ValueError("partial_annotation_not_consumed")
                 if candidate != manifest and file_digest(candidate) != file_digest(manifest):
                     raise ValueError("遗留清单与重新验真的成功提交不一致")
@@ -332,7 +341,7 @@ class Consumer:
             # Immutable completed snapshots are hash-checked once per process. A restart,
             # changed journal or changed ledger payload always performs the full check.
             cached = self.verified_jobs.get(key)
-            if (state == "complete" and previous and cached
+            if (state in DELIVERED_STATES and previous and cached
                     and cached[0] == digest(payload) and cached[1] is previous):
                 counts[previous["status"]] += 1
                 continue
@@ -340,7 +349,7 @@ class Consumer:
                 value = self.persist(key, {"status": "not_consumed", "reason": "unsupported_legacy_config"})
             elif payload.get("precheck_config_sha256") != scope["sha256"]:
                 value = self.persist(key, {"status": "not_consumed", "reason": "precheck_scope_hash_mismatch"})
-            elif state != "complete":
+            elif state not in DELIVERED_STATES:
                 value = self.persist(key, {"status": "not_consumed", "reason": "annotation_" + state})
             elif needs_work and processed >= limit:
                 counts["deferred"] += 1

@@ -21,6 +21,85 @@ from .output import derived_admission_record, source_frame_boundaries, write_jso
 from .service import admission_verification_batch, load_snapshot, read_jsonl, verify_admission
 from .settings import load_settings
 
+# 终态：complete 全部片段成功；partial 成功片段可交付、其余只有确定性样本拒绝；
+# rejected 没有成功片段且全部是确定性拒绝。三者都占位、不重派；failed 才需要显式重试。
+DELIVERED_STATES = frozenset({"complete", "partial"})
+TERMINAL_STATES = frozenset({"complete", "partial", "rejected"})
+
+
+def _sample_rejected_leaf(row):
+    """叶子失败的每条错误都必须是已登记的不可重试样本拒绝，才算确定性结局。"""
+    from ..backends.common import is_sample_rejection
+
+    errors = row.get("errors") or [row]
+    return row.get("status") == "failed" and all(
+        isinstance(error, dict) and is_sample_rejection(error) for error in errors
+    )
+
+
+def geometry_outcome(summary):
+    """按片段分类几何运行；任何可重试失败、未完成或计数不一致都判 failed。"""
+    failed = {"outcome": "failed", "succeeded_clips": 0, "rejected_clips": [], "rejected_seconds": 0.0}
+    if (
+        not isinstance(summary, dict)
+        or not summary.get("finished_at")
+        or summary.get("termination_reason") != "completed"
+        or any(summary.get(k, 0) for k in ("incomplete", "not_started"))
+    ):
+        return failed
+    sessions = summary.get("sessions") or {}
+    leaves = {sid: row for sid, row in sessions.items() if not row.get("superseded_by_split")}
+    if not leaves:
+        return failed
+    succeeded, rejected = [], []
+    for sid, row in leaves.items():
+        if row.get("status") == "succeeded":
+            succeeded.append(sid)
+        elif _sample_rejected_leaf(row):
+            rejected.append(sid)
+        else:
+            return failed
+    if summary.get("failed", 0) != len(rejected):
+        return failed
+    sources = summary.get("sources")
+    if sources is None:
+        # 旧摘要没有逐源状态时只信任全部成功。
+        if rejected or summary.get("failed_sources", 0):
+            return failed
+    else:
+        seen, failed_sources = set(), 0
+        for source in sources.values():
+            clips = source.get("clip_ids") or []
+            if not clips or any(cid not in leaves or cid in seen for cid in clips):
+                return failed
+            seen.update(clips)
+            good = sum(cid in succeeded for cid in clips)
+            expected = "succeeded" if good == len(clips) else "partial_success" if good else "failed"
+            if source.get("status") != expected:
+                return failed
+            failed_sources += expected == "failed"
+        counts = summary.get("source_status_counts", {})
+        if (
+            seen != set(leaves)
+            or summary.get("failed_sources", 0) != failed_sources
+            or any(counts.get(k, 0) for k in ("incomplete", "not_started"))
+        ):
+            return failed
+    details = []
+    for sid in sorted(rejected):
+        row, clip = leaves[sid], leaves[sid].get("clip") or {}
+        codes = sorted({e.get("error_code") for e in (row.get("errors") or [row]) if isinstance(e, dict)})
+        details.append({"clip_id": sid, "error_codes": codes,
+                        **{k: clip.get(k) for k in ("start_s", "end_s", "source_frame_range")}})
+    seconds = sum(
+        d["end_s"] - d["start_s"]
+        for d in details
+        if isinstance(d.get("start_s"), (int, float)) and isinstance(d.get("end_s"), (int, float))
+    )
+    outcome = "complete" if not rejected else "partial" if succeeded else "rejected"
+    return {"outcome": outcome, "succeeded_clips": len(succeeded), "rejected_clips": details,
+            "rejected_seconds": seconds}
+
 
 def _db(root):
     root = Path(root).resolve()
@@ -1054,8 +1133,8 @@ def _run_worker_locked(output, job_key):
         row = db.execute("SELECT * FROM jobs WHERE job_key=?", (job_key,)).fetchone()
         if row is None:
             raise ValueError("未登记的派发任务")
-        if row["state"] == "complete":
-            return {"status": "already_complete", "job_key": job_key}
+        if row["state"] in TERMINAL_STATES:
+            return {"status": "already_" + row["state"], "job_key": job_key}
         if row["state"] not in {"prepared", "running"}:
             raise ValueError("任务状态不能直接启动；失败或失效任务须显式重试，替换预留不能启动")
         payload, route = json.loads(row["payload"]), row["route"]
@@ -1110,24 +1189,15 @@ def _run_worker_locked(output, job_key):
             )
             annotation_started = True
             result = run_pipeline(sessions, load_config(payload["downstream_config"]), payload["output"])
-            leaves = [r for r in result.get("sessions", {}).values() if not r.get("superseded_by_split")]
-            if (
-                not result.get("finished_at")
-                or result.get("termination_reason") != "completed"
-                or not leaves
-                or any(result.get(k, 0) for k in ("failed", "failed_sources", "incomplete", "not_started"))
-                or any(r.get("status") != "succeeded" for r in leaves)
-                or any(
-                    result.get("source_status_counts", {}).get(k, 0)
-                    for k in ("partial_success", "failed", "incomplete", "not_started")
-                )
-            ):
+            delivery = geometry_outcome(result)
+            if delivery["outcome"] == "failed":
                 raise RuntimeError("几何未完整成功，保留部分结果与失败证据")
-        state = "complete"
-        write_json(
-            output / "jobs" / job_key / "result.json",
-            {"status": state, "summary": result, "annotation_started": True},
-        )
+        state = "complete" if route == "caption" else delivery["outcome"]
+        record = {"status": state, "summary": result, "annotation_started": True}
+        if route != "caption":
+            # 确定性样本拒绝重试无益：成功片段照常交付，拒绝片段与原因随结果登记。
+            record["delivery"] = delivery
+        write_json(output / "jobs" / job_key / "result.json", record)
     except BaseException as exc:
         state = "stale_admission" if admission_phase and not annotation_started else "failed"
         if not annotation_started:

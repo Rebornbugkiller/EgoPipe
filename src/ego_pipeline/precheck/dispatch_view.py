@@ -336,15 +336,31 @@ class DispatchView:
                 self.caption(job)
                 output.update(result_link_verified=True, caption_url="/dispatch/jobs/" + key + "/caption/")
             elif job["route"] == "handpose" and output.get("summary"):
+                from .dispatch import geometry_outcome
+
                 entry = job["entry"]
+                partial = job["state"] in {"partial", "rejected"}
+                delivery = geometry_outcome(output["summary"])
+                rejected_ids = {row["clip_id"] for row in delivery["rejected_clips"]} if partial else set()
+                leaves = {
+                    sid: row
+                    for sid, row in output["summary"].get("sessions", {}).items()
+                    if not row.get("superseded_by_split") and row.get("clip")
+                }
+                # 覆盖核对包含确定性拒绝片段；可交付范围只列成功片段。
                 clips = [
                     row["clip"]
-                    for row in output["summary"].get("sessions", {}).values()
-                    if not row.get("superseded_by_split")
-                    and row.get("status") == "succeeded"
-                    and row.get("clip")
+                    for sid, row in leaves.items()
+                    if row.get("status") == "succeeded" or sid in rejected_ids
                 ]
-                valid = bool(clips)
+                valid = bool(clips) and (
+                    not partial
+                    or (
+                        delivery["outcome"] == job["state"]
+                        and record.get("status") == job["state"]
+                        and record.get("delivery") == delivery
+                    )
+                )
                 for clip in clips:
                     frames = clip.get("source_frame_range", [])
                     valid = valid and (
@@ -379,9 +395,13 @@ class DispatchView:
                             for left, right in zip(ordered, ordered[1:])
                         )
                     )
+                delivered = [
+                    row["clip"] for sid, row in leaves.items() if row.get("status") == "succeeded"
+                ]
                 output.update(
                     result_link_verified=bool(valid),
-                    verified_clip_ranges=clips if valid else [],
+                    verified_clip_ranges=delivered if valid else [],
+                    rejected_clip_ranges=delivery["rejected_clips"] if valid and partial else [],
                     note="只核对派发来源、区间及摘要中的源帧范围；此摘要未关联独立手部质检记录，请在手部标注模块查看。",
                 )
         except (OSError, ValueError, KeyError, TypeError) as exc:

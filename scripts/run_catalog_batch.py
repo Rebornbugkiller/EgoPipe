@@ -26,6 +26,7 @@ from ego_pipeline.precheck.service import (
     load_snapshot,
     read_jsonl,
     run_precheck,
+    source_stat,
     verify_source_identity,
 )
 from ego_pipeline.precheck.settings import load_settings, policy_key
@@ -206,7 +207,18 @@ def _storage(plan):
     return {"available": all(r["free_bytes"] >= r["minimum_bytes"] for r in checks), "volumes": checks}
 
 
-def _validate_snapshot(row, qc, config, expected=None):
+def _content_stamps(report):
+    """原片和技术档案的 (dev, ino, size, mtime_ns, ctime_ns)；恢复时与登记值比对。"""
+    artifact = report.get("analysis_artifacts")
+    if not artifact:
+        raise ValueError("报告缺少技术归档摘要")
+    paths = [report["source"]["video_path"]] if report["source"].get("sha256") else []
+    paths += [str(Path(artifact["directory"]) / name) for name in artifact.get("files", {})]
+    return {str(Path(p).resolve()): source_stat(p) for p in paths}
+
+
+def _validate_snapshot(row, qc, config, expected=None, trusted_stamps=None):
+    """完整验真原片与档案；恢复时若元信息与上次完整验真一致，则不再整读原片。"""
     snapshot, reports, saved = load_snapshot(qc)
     if saved != config or len(reports) != 1:
         raise ValueError("单源扫描快照与冻结配置或数量不一致")
@@ -223,10 +235,20 @@ def _validate_snapshot(row, qc, config, expected=None):
              "source_sha256": source.get("sha256"), "status": report["analysis"]["status"]}
     if expected and any(proof.get(k) != expected.get(k) for k in proof):
         raise ValueError("已完成源的不可变快照发生变化")
-    if source.get("sha256"):
-        verify_source_identity(source["video_path"], source["sha256"])
-    verify_artifacts(report)
-    return report, proof
+    before = _content_stamps(report)
+    if not trusted_stamps or before != trusted_stamps:
+        if source.get("sha256"):
+            verify_source_identity(source["video_path"], source["sha256"])
+        verify_artifacts(report)
+    # 只登记验真前后都未变的元信息，避免把验真期间被改动的文件记成可信。
+    after = _content_stamps(report)
+    return report, proof, after if after == before else None
+
+
+def _technical_routes(report):
+    return {route: {"decision": value["decision"], "reasons": value.get("reasons", []),
+                    "durations_s": value.get("durations_s", {})}
+            for route, value in report["routes"].items() if route in ("handpose", "caption")}
 
 
 def _scan_one(row, root, config):
@@ -243,8 +265,9 @@ def _scan_one(row, root, config):
     # exact source snapshot. It is never republished while its workers use it.
     if not (qc / "latest.json").is_file():
         run_precheck(manifest=manifest, output=qc, config=config)
-    report, proof = _validate_snapshot(row, qc, config)
-    return {"input_sha": digest(row), "qc_root": str(qc), **proof,
+    report, proof, stamps = _validate_snapshot(row, qc, config)
+    return {"input_sha": digest(row), "qc_root": str(qc), **proof, "content_stamps": stamps,
+            "technical_routes": _technical_routes(report),
             "technical_holds": {route: report["routes"][route]["decision"] != "pass" for route in ("handpose", "caption")},
             "technical_failure": report["analysis"].get("status") != "complete"
             or report["analysis"].get("coverage", {}).get("decode") != "full"
@@ -292,7 +315,7 @@ def _unfinished_protected(db, ledger):
             found.update({r["job_key"]: dict(r) for r in shared.execute(
                 "SELECT job_key,state,route FROM jobs WHERE job_key IN (" + ",".join("?" for _ in chunk) + ")", chunk)})
     return [found.get(key, {"job_key": key, "state": "missing"}) for key in keys
-            if found.get(key, {}).get("state") != "complete"]
+            if found.get(key, {}).get("state") not in dispatch.TERMINAL_STATES]
 
 
 def _completion_proof(ledger, key):
@@ -304,12 +327,29 @@ def _completion_proof(ledger, key):
     job = view.job(key)
     detail = view.detail(key)
     result, summary = detail.get("result", {}), detail.get("summary", {})
-    if (job["state"] != "complete" or result.get("status") != "complete"
+    if (job["state"] not in dispatch.TERMINAL_STATES or result.get("status") != job["state"]
             or result.get("annotation_started") is not True or not summary
             or result.get("summary") != summary or not detail.get("result_link_verified")):
         raise ValueError("完成账本缺少对应完整结果、来源或区间证据")
-    keys = []
-    if job["route"] == "caption":
+    keys, delivery = [], None
+    if job["route"] == "caption" and job["state"] != "complete":
+        raise ValueError("Caption 只有完整完成一种终态")
+    if job["state"] in {"partial", "rejected"}:
+        delivery = dispatch.geometry_outcome(summary)
+        if delivery["outcome"] != job["state"] or result.get("delivery") != delivery:
+            raise ValueError("部分交付与片段结果分类不一致")
+        store_root = Path(summary.get("config", {}).get("task_store_root") or job["annotations"])
+        store = TaskStore(store_root)
+        for row in delivery["rejected_clips"]:
+            errors = summary["sessions"][row["clip_id"]].get("errors") or [summary["sessions"][row["clip_id"]]]
+            for error in errors:
+                # 确定性拒绝必须在任务库里有对应的终态失败记录，不能只凭摘要声明。
+                if not isinstance(error.get("task_key"), str) or store.lookup_rejection(error["task_key"]) is None:
+                    raise ValueError("拒绝片段缺少任务库中的确定性拒绝记录")
+        leaves = [r for r in summary.get("sessions", {}).values()
+                  if not r.get("superseded_by_split") and r.get("status") == "succeeded"]
+        keys = [row.get("task_key") for row in leaves]
+    elif job["route"] == "caption":
         run, reports = view.caption(job)
         if run.get("status") != "succeeded" or not run.get("finished_at"):
             raise ValueError("Caption未完整结束")
@@ -352,9 +392,11 @@ def _completion_proof(ledger, key):
 
     for key_to_check in keys:
         check(key_to_check)
-    return {"job_key": key, "verified_at": time.time(), "committed_tasks": len(seen),
+    return {"job_key": key, "state": job["state"], "verified_at": time.time(), "committed_tasks": len(seen),
             "result_sha256": file_digest(job["directory"] / "result.json"),
-            "summary_sha256": file_digest(job["annotations"] / "latest-run.json")}
+            "summary_sha256": file_digest(job["annotations"] / "latest-run.json"),
+            **({"rejected_clips": len(delivery["rejected_clips"]),
+                "rejected_seconds": delivery["rejected_seconds"]} if delivery else {})}
 
 
 def _initialize_root(root, batch_id):
@@ -450,7 +492,13 @@ def _execute_plan(plan, *, poll_seconds=5., stop_event=None):
                 if record.get("input_sha") != digest(by_id[entry["source_id"]]):
                     raise ValueError("完成来源记录身份已变化")
                 if record.get("qc_root"):
-                    _validate_snapshot(by_id[entry["source_id"]], Path(record["qc_root"]), config, record)
+                    _, _, stamps = _validate_snapshot(by_id[entry["source_id"]], Path(record["qc_root"]), config,
+                                                      record, trusted_stamps=record.get("content_stamps"))
+                    if stamps and stamps != record.get("content_stamps"):
+                        # 旧记录补登记验真元信息，下次恢复不再整读原片。
+                        record["content_stamps"] = stamps
+                        db.execute("UPDATE sources SET record=? WHERE source_id=?",
+                                   (json.dumps(record), entry["source_id"]))
                 if record.get("dispatch_result"):
                     proof = record["dispatch_result"]
                     if file_digest(proof["path"]) != proof["sha256"]:
@@ -481,9 +529,10 @@ def _execute_plan(plan, *, poll_seconds=5., stop_event=None):
                 state["raw_scan_complete"] = not pending and not futures
                 jobs = _job_progress(ledger, config_path)
                 for job in jobs["jobs"]:
-                    if job["state"] == "complete":
+                    if job["state"] in dispatch.TERMINAL_STATES:
                         check_completion(job["job_key"])
-                    if job["state"] in {"running", "complete", "failed"} and job["source_id"] not in claimed:
+                    if (job["state"] in {"running", "failed", *dispatch.TERMINAL_STATES}
+                            and job["source_id"] not in claimed):
                         db.execute("UPDATE sources SET annotation_claimed=1 WHERE source_id=?", (job["source_id"],))
                         claimed.add(job["source_id"])
                 db.commit()
@@ -538,7 +587,7 @@ def _execute_plan(plan, *, poll_seconds=5., stop_event=None):
                         for conflict in item.get("conflicts", []):
                             if conflict.get("job_key"):
                                 db.execute("INSERT OR IGNORE INTO protected_jobs VALUES(?,?)", (conflict["job_key"], sid))
-                                if conflict.get("state") in {"running", "complete", "failed"}:
+                                if conflict.get("state") in {"running", "failed", *dispatch.TERMINAL_STATES}:
                                     db.execute("UPDATE sources SET annotation_claimed=1 WHERE source_id=?", (sid,))
                                     claimed.add(sid)
                     status = "planned"

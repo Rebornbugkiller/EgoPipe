@@ -1051,3 +1051,72 @@ def test_linux_process_identity_rejects_exited_states_even_when_proc_file_exists
         lambda value: ProcStat() if str(value) == "/proc/987123/stat" else original_path(value),
     )
     assert dispatch._start(987123) == expected
+
+
+def _rejected_leaf(code="droid_insufficient_keyframes", **extra):
+    error = {"status": "failed", "failure_kind": "sample_rejected", "error_code": code,
+             "retryable": False, "task_key": "f" * 64}
+    return {**error, "errors": [error], **extra}
+
+
+def _geometry_summary(sessions, sources):
+    failed = sum(row.get("status") == "failed" and not row.get("superseded_by_split") for row in sessions.values())
+    return {"finished_at": 1.0, "termination_reason": "completed", "sessions": sessions, "sources": sources,
+            "succeeded": len(sessions) - failed, "failed": failed,
+            "failed_sources": sum(s["status"] == "failed" for s in sources.values()),
+            "not_started": 0, "incomplete": 0}
+
+
+def test_geometry_outcome_separates_sample_rejection_from_retryable_failure():
+    clip = {"start_s": 10.0, "end_s": 11.0, "source_frame_range": [0, 10]}
+    partial = _geometry_summary(
+        {"ok": {"status": "succeeded"}, "bad": _rejected_leaf(clip=clip)},
+        {"source": {"status": "partial_success", "clip_ids": ["ok", "bad"]}},
+    )
+    outcome = dispatch.geometry_outcome(partial)
+    assert outcome["outcome"] == "partial" and outcome["succeeded_clips"] == 1
+    assert outcome["rejected_clips"][0]["error_codes"] == ["droid_insufficient_keyframes"]
+    assert outcome["rejected_seconds"] == 1.0
+    rejected = _geometry_summary({"bad": _rejected_leaf()}, {"source": {"status": "failed", "clip_ids": ["bad"]}})
+    assert dispatch.geometry_outcome(rejected)["outcome"] == "rejected"
+    # 可重试失败、未知拒绝码、来源状态与片段不符，都不能当作确定性结局。
+    for broken in (
+        {"status": "failed", "error": "cuda oom"},
+        _rejected_leaf(code="unknown"),
+        {**_rejected_leaf(), "retryable": True, "errors": [{**_rejected_leaf(), "retryable": True}]},
+    ):
+        summary = _geometry_summary({"ok": {"status": "succeeded"}, "bad": broken},
+                                    {"source": {"status": "partial_success", "clip_ids": ["ok", "bad"]}})
+        assert dispatch.geometry_outcome(summary)["outcome"] == "failed"
+    lying = _geometry_summary({"ok": {"status": "succeeded"}, "bad": _rejected_leaf()},
+                              {"source": {"status": "succeeded", "clip_ids": ["ok", "bad"]}})
+    assert dispatch.geometry_outcome(lying)["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("expected", ["partial", "rejected"])
+def test_sample_rejected_geometry_is_terminal_and_never_redispatched(tmp_path, monkeypatch, expected):
+    from ego_pipeline import pipeline
+
+    batch = publish(tmp_path, spans=((10.0, 12.0),))
+    geometry = tmp_path / "geometry.json"
+    geometry.write_text(
+        json.dumps({"scheduler": "streaming", "task_key_version": 2, "long_video": {"enabled": True}})
+    )
+    dispatch.dispatch_once(
+        batch["root"], batch["config"], batch["output"], geometry_config=geometry, launch=False
+    )
+    row = jobs(batch)[0]
+    sessions = {"bad": _rejected_leaf(clip={"start_s": 11.0, "end_s": 12.0, "source_frame_range": [10, 20]})}
+    if expected == "partial":
+        sessions["ok"] = {"status": "succeeded"}
+    status = "partial_success" if expected == "partial" else "failed"
+    summary = _geometry_summary(sessions, {"source": {"status": status, "clip_ids": sorted(sessions)}})
+    calls = []
+    monkeypatch.setattr(pipeline, "run_pipeline", lambda *a, **k: calls.append(1) or summary)
+    assert dispatch.run_worker(batch["output"], row["job_key"])["status"] == expected
+    assert jobs(batch)[0]["state"] == expected
+    result = json.loads((batch["output"] / "jobs" / row["job_key"] / "result.json").read_text())
+    assert result["delivery"]["outcome"] == expected and len(result["delivery"]["rejected_clips"]) == 1
+    # 终态不再启动下游，也不需要显式重试。
+    assert dispatch.run_worker(batch["output"], row["job_key"])["status"] == "already_" + expected
+    assert calls == [1]
